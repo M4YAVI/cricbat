@@ -17,12 +17,32 @@ function Loop() {
 function useControls() {
   useEffect(() => {
     const live = () => { const s = useGame.getState(); return s.screen === "match" && !s.paused; };
-    const move = (e: MouseEvent) => { if (live()) engine.look(e.movementX, e.movementY); };
-    const wheel = (e: WheelEvent) => { if (!live()) return; e.preventDefault(); engine.wheel(e.deltaY, e.deltaMode); };
+    const move = (e: MouseEvent) => {
+      if (!live()) return;
+      if (document.pointerLockElement) {
+        engine.look(e.movementX, e.movementY);
+      } else {
+        // Smooth fallback aiming even when pointer lock isn't active
+        const nx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+        const ny = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+        engine.aimPointer(nx, ny);
+      }
+    };
+    const wheel = (e: WheelEvent) => {
+      if (!live()) return;
+      e.preventDefault();
+      engine.wheel(e.deltaY, e.deltaMode);
+    };
     const down = (e: MouseEvent) => {
-      if (!live() || e.button !== 0) return;
-      if (!document.pointerLockElement) lockPointer();
-      engine.click();
+      if (!live()) return;
+      if (e.button === 0 || e.button === 1 || e.button === 2) {
+        e.preventDefault();
+        if (!document.pointerLockElement) lockPointer();
+        engine.mouseDown(e.button, e.shiftKey);
+      }
+    };
+    const ctxMenu = (e: MouseEvent) => {
+      if (live()) e.preventDefault();
     };
     const pause = () => { const s = useGame.getState(); if (s.screen === "match" && !s.paused) s.set({ paused: true }); };
     const key = (e: KeyboardEvent) => {
@@ -39,12 +59,25 @@ function useControls() {
     const up = (e: KeyboardEvent) => engine.key(e.code, false, false);
     let was = false;
     const lock = () => { const now = !!document.pointerLockElement; if (was && !now) pause(); was = now; };
-    addEventListener("mousemove", move); addEventListener("wheel", wheel, { passive: false }); addEventListener("mousedown", down);
-    addEventListener("keydown", key); addEventListener("keyup", up); addEventListener("blur", pause); document.addEventListener("pointerlockchange", lock);
+    addEventListener("mousemove", move);
+    addEventListener("wheel", wheel, { passive: false });
+    addEventListener("mousedown", down);
+    addEventListener("contextmenu", ctxMenu);
+    addEventListener("keydown", key);
+    addEventListener("keyup", up);
+    addEventListener("blur", pause);
+    document.addEventListener("pointerlockchange", lock);
     const off = useGame.subscribe((s, p) => { if (p.screen === "match" && s.screen !== "match" && document.pointerLockElement) { was = false; document.exitPointerLock(); } });
     return () => {
-      removeEventListener("mousemove", move); removeEventListener("wheel", wheel); removeEventListener("mousedown", down);
-      removeEventListener("keydown", key); removeEventListener("keyup", up); removeEventListener("blur", pause); document.removeEventListener("pointerlockchange", lock); off();
+      removeEventListener("mousemove", move);
+      removeEventListener("wheel", wheel);
+      removeEventListener("mousedown", down);
+      removeEventListener("contextmenu", ctxMenu);
+      removeEventListener("keydown", key);
+      removeEventListener("keyup", up);
+      removeEventListener("blur", pause);
+      document.removeEventListener("pointerlockchange", lock);
+      off();
     };
   }, []);
 }
@@ -59,7 +92,6 @@ export default function App() {
   useEffect(() => {
     const s = useGame.getState().settings;
     audio.volume(s.volume, s.crowd);
-    // jersey names and numbers are painted with this face, so wait for it
     const go = () => { engine.paintBoard(); setFonts(true); };
     Promise.race([Promise.all(["600", "700", "800"].map((w) => document.fonts.load(`${w} 40px 'Saira Extra Condensed'`))), new Promise((r) => setTimeout(r, 1500))]).then(go, go);
   }, []);
@@ -68,7 +100,7 @@ export default function App() {
     <div ref={stage} id="stage" className="fixed inset-0" style={{ cursor: screen === "match" && !paused ? "none" : undefined }}>
       {fonts && (
         <>
-          <Canvas shadows="percentage" dpr={[1, 1.75]} camera={{ fov: 42, near: 0.04, far: 900 }} gl={{ antialias: true, powerPreference: "high-performance", toneMappingExposure: 1.02 }}>
+          <Canvas shadows="percentage" dpr={[1, 1.75]} camera={{ fov: 44, near: 0.04, far: 900 }} gl={{ antialias: true, powerPreference: "high-performance", toneMappingExposure: 1.04 }}>
             <Stadium />
             <Loop />
           </Canvas>

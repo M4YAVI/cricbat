@@ -22,6 +22,9 @@ function paintPattern(g: CanvasRenderingContext2D, k: Kit, W: number, H: number)
   g.fillStyle = k.base;
   g.fillRect(0, 0, W, H);
   const A = k.alt, T = k.trim;
+  // subtle athletic fabric micro-weave
+  g.fillStyle = "rgba(255,255,255,0.03)";
+  for (let y = 0; y < H; y += 4) g.fillRect(0, y, W, 1);
   // drawn twice: once around the chest (x=0 seam) and once around the back (x=W/2)
   const each = (f: (cx: number) => void) => [0, W / 2, W].forEach(f);
   switch (k.pattern) {
@@ -81,39 +84,104 @@ function paintPattern(g: CanvasRenderingContext2D, k: Kit, W: number, H: number)
       });
       break;
   }
-  // hem and side seams
+  // athletic mesh side panels, collar piping, and hem trim
   g.fillStyle = T;
-  g.fillRect(0, H - 9, W, 9);
-  g.globalAlpha = 0.13; g.fillStyle = "#000";
-  g.fillRect(W / 4 - 4, 0, 8, H); g.fillRect((3 * W) / 4 - 4, 0, 8, H);
+  g.fillRect(0, H - 10, W, 10);
+  g.fillRect(0, 0, W, 8);
+  g.globalAlpha = 0.22; g.fillStyle = "#000";
+  g.fillRect(W / 4 - 12, 30, 24, H - 40); g.fillRect((3 * W) / 4 - 12, 30, 24, H - 40);
+  g.globalAlpha = 0.35; g.fillStyle = T;
+  g.fillRect(W / 4 - 2, 30, 4, H - 40); g.fillRect((3 * W) / 4 - 2, 30, 4, H - 40);
   g.globalAlpha = 1;
 }
 
 export function jerseyTexture(k: Kit, name: string, num: number, short: string) {
   const [c, g] = canvas(512, 256);
   paintPattern(g, k, 512, 256);
+  // subtle front chest placket & team crest badge
+  [0, 512].forEach((cx) => {
+    g.fillStyle = k.trim;
+    g.fillRect(cx - 5, 0, 10, 44);
+    g.fillStyle = k.alt;
+    g.fillRect(cx - 3, 0, 6, 40);
+  });
+  // small left-chest crest shield
+  g.fillStyle = k.trim;
+  g.beginPath(); g.arc(46, 54, 14, 0, Math.PI * 2); g.fill();
+  g.fillStyle = k.alt;
+  g.beginPath(); g.arc(46, 54, 10, 0, Math.PI * 2); g.fill();
+
   g.textAlign = "center";
   g.lineJoin = "round";
   const put = (s: string, x: number, y: number, size: number, max: number) => {
     g.font = `800 ${size}px ${FONT}`;
-    g.lineWidth = size * 0.11;
+    g.lineWidth = size * 0.12;
     g.strokeStyle = k.pattern === "plain" ? k.base : k.alt;
     g.strokeText(s, x, y, max);
     g.fillStyle = k.text;
     g.fillText(s, x, y, max);
   };
-  put(name.replace(/^\w\. /, "").toUpperCase(), 256, 74, 36, 130);
-  put(String(num), 256, 186, 122, 120);
-  [0, 512].forEach((x) => { put(short, x, 122, 46, 100); });
-  put(String(num), 46, 76, 24, 40);
-  return tex(c, 4);
+  put(name.replace(/^\w\. /, "").toUpperCase(), 256, 72, 38, 142);
+  put(String(num), 256, 188, 126, 128);
+  [0, 512].forEach((x) => { put(short, x, 122, 48, 104); });
+  put(String(num), 46, 86, 22, 36);
+  return tex(c, 8);
 }
+
+/** Realistic stitched leather cricket ball texture (white limited-overs Kookaburra style) */
+export function ballTexture(white = true) {
+  const [c, g] = canvas(512, 256);
+  // Leather base with subtle shiny side vs scuffed side
+  const gr = g.createLinearGradient(0, 0, 0, 256);
+  if (white) {
+    gr.addColorStop(0, "#fbfaf5");
+    gr.addColorStop(0.47, "#f0efe7");
+    gr.addColorStop(0.53, "#e8e6dc");
+    gr.addColorStop(1, "#f7f6ef");
+  } else {
+    gr.addColorStop(0, "#a81822");
+    gr.addColorStop(0.47, "#8a111a");
+    gr.addColorStop(0.53, "#780e16");
+    gr.addColorStop(1, "#9a151f");
+  }
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 512, 256);
+
+  // Subtle leather grain
+  seed = 77;
+  for (let i = 0; i < 3500; i++) {
+    g.fillStyle = rr() > 0.5 ? "rgba(0,0,0,0.035)" : "rgba(255,255,255,0.05)";
+    g.fillRect(rr() * 512, rr() * 256, 2, 2);
+  }
+
+  // Primary stitched equator seam (groove + 4 rows of crisp angled stitches)
+  g.fillStyle = white ? "#cfd4cb" : "#4b090e";
+  g.fillRect(0, 122, 512, 12);
+  g.fillStyle = white ? "#1c7a4c" : "#f4eedc";
+  for (let x = 2; x < 512; x += 8) {
+    // inner double stitch
+    g.fillRect(x, 124, 4, 2);
+    g.fillRect(x + 3, 130, 4, 2);
+    // outer double stitch
+    g.fillRect(x + 1, 118, 4, 2);
+    g.fillRect(x + 2, 136, 4, 2);
+  }
+
+  // Quarter-seam subtle emboss
+  g.strokeStyle = white ? "rgba(160,165,155,0.28)" : "rgba(40,4,8,0.35)";
+  g.lineWidth = 2;
+  g.beginPath(); g.moveTo(128, 0); g.lineTo(128, 256); g.moveTo(384, 0); g.lineTo(384, 256); g.stroke();
+
+  const t = tex(c, 8);
+  t.wrapS = THREE.RepeatWrapping;
+  return t;
+}
+
 /** Flat swatch for menus */
 export function kitSwatch(k: Kit, num = 7): string {
   const [c, g] = canvas(512, 256);
   paintPattern(g, k, 512, 256);
   const [d, h] = canvas(160, 160);
-  // body panel from the back, plus sleeves, cut to a shirt outline
   h.beginPath();
   [[50, 10], [66, 18], [94, 18], [110, 10], [152, 40], [134, 72], [118, 62], [118, 152], [42, 152], [42, 62], [26, 72], [8, 40]].forEach(([x, y], i) => (i ? h.lineTo(x, y) : h.moveTo(x, y)));
   h.closePath();
@@ -164,13 +232,11 @@ export function pitchTexture(v: Venue) {
   const [c, g] = canvas(W, H);
   const dry = v.turn > 1.1 ? "#c9a878" : v.time === "overcast" ? "#b9ae7c" : v.bounce > 1.15 ? "#cdb98d" : "#c8b286";
   g.fillStyle = dry; g.fillRect(0, 0, W, H);
-  // soft grass bleed at the sides
   [0, 1].forEach((s) => { const gr = g.createLinearGradient(s ? W : 0, 0, s ? W - 110 : 110, 0); gr.addColorStop(0, "rgba(82,140,58,1)"); gr.addColorStop(0.45, "rgba(110,150,75,0.55)"); gr.addColorStop(1, "rgba(120,150,80,0)"); g.fillStyle = gr; g.fillRect(s ? W - 110 : 0, 0, 110, H); });
   for (let i = 0; i < 15000; i++) { g.fillStyle = rr() > 0.45 ? "rgba(90,62,28,0.08)" : "rgba(255,246,210,0.1)"; g.fillRect(rr() * W, rr() * H, 1 + rr() * 3, 2 + rr() * 9); }
   for (let i = 0; i < (v.turn > 1.1 ? 130 : 55); i++) { let x = 80 + rr() * (W - 160), y = rr() * H; g.strokeStyle = "rgba(70,44,18,0.34)"; g.lineWidth = 0.8 + rr(); g.beginPath(); g.moveTo(x, y); for (let k = 0; k < 6; k++) { x += rr() * 22 - 11; y += rr() * 22 - 11; g.lineTo(x, y); } g.stroke(); }
-  // rough and footmarks
   for (let i = 0; i < 150; i++) { const e = rr() > 0.5; const y = (e ? 0.17 : 0.83) * H + (rr() - 0.5) * 300; g.fillStyle = "rgba(94,60,28,0.1)"; g.beginPath(); g.ellipse(W / 2 + (rr() - 0.5) * 230, y, 6 + rr() * 18, 10 + rr() * 22, rr() * 3, 0, 7); g.fill(); }
-  const Y = (z: number) => ((z + 10.06 + L / 2) / L) * H; // world z -> row
+  const Y = (z: number) => ((z + 10.06 + L / 2) / L) * H;
   g.fillStyle = "#fbfaf2";
   const line = (x0: number, z0: number, x1: number, z1: number) => { const w = 0.05 * px; g.fillRect(W / 2 + Math.min(x0, x1) * px - (x0 === x1 ? w / 2 : 0), Y(Math.min(z0, z1)) - (z0 === z1 ? (0.05 * H) / L / 2 : 0), x0 === x1 ? w : Math.abs(x1 - x0) * px, z0 === z1 ? (0.05 * H) / L : (Math.abs(z1 - z0) * H) / L); };
   for (const [s, d] of [[0, -1], [-20.12, 1]]) {
@@ -184,7 +250,7 @@ export function pitchTexture(v: Venue) {
   return tex(c, 16);
 }
 
-const ADS: [string, string, string][] = [["CHAI & CO.", "#b3202c", "#fff3da"], ["SCROLL TO SLOG", "#f2b632", "#1a1a16"], ["WILLOWWORKS", "#f3f0e4", "#1f4a35"], ["DOOSRA MOTORS", "#17458f", "#ffffff"], ["GULLY BANK", "#0f6b4a", "#ffe9a8"], ["LONG-ON AIRWAYS", "#ffffff", "#c4302b"], ["SILLY POINT TYRES", "#1c1c1f", "#f2b632"], ["NIGHTWATCHMAN COFFEE", "#5b2f1b", "#ffdca8"]];
+const ADS: [string, string, string][] = [["CHAI & CO.", "#b3202c", "#fff3da"], ["MIDDLE IT PRO", "#f2b632", "#1a1a16"], ["WILLOWWORKS", "#f3f0e4", "#1f4a35"], ["DOOSRA MOTORS", "#17458f", "#ffffff"], ["GULLY BANK", "#0f6b4a", "#ffe9a8"], ["LONG-ON AIRWAYS", "#ffffff", "#c4302b"], ["SILLY POINT TYRES", "#1c1c1f", "#f2b632"], ["NIGHTWATCHMAN COFFEE", "#5b2f1b", "#ffdca8"]];
 export function adTexture() {
   const [c, g] = canvas(4096, 96);
   const w = 4096 / ADS.length;
@@ -196,14 +262,43 @@ export function adTexture() {
 
 export function batTexture(b: BatSpec) {
   seed = 41;
-  const [c, g] = canvas(128, 512);
-  g.fillStyle = b.wood; g.fillRect(0, 0, 128, 512);
-  for (let i = 0; i < 9; i++) { g.strokeStyle = "rgba(80,40,10,0.28)"; g.lineWidth = 1.4; const x = 8 + i * 14; g.beginPath(); g.moveTo(x, 0); g.bezierCurveTo(x + 5, 170, x - 5, 340, x + 2, 512); g.stroke(); }
-  for (let i = 0; i < 300; i++) { g.fillStyle = "rgba(90,50,15,0.12)"; g.fillRect(rr() * 128, rr() * 512, 1, 8 + rr() * 24); }
-  g.fillStyle = b.sticker; g.beginPath(); g.moveTo(0, 26); g.lineTo(128, 0); g.lineTo(128, 214); g.lineTo(0, 250); g.fill();
-  g.fillStyle = b.accent; g.beginPath(); g.moveTo(0, 262); g.lineTo(128, 226); g.lineTo(128, 238); g.lineTo(0, 276); g.fill();
-  g.save(); g.translate(64, 126); g.rotate(-Math.PI / 2); g.fillStyle = b.accent; g.font = `800 58px ${FONT}`; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(b.name.toUpperCase(), 0, 4, 190); g.restore();
-  g.fillStyle = "rgba(150,30,30,0.35)"; [[60, 380], [78, 402], [50, 420]].forEach(([x, y]) => { g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); });
+  const [c, g] = canvas(256, 512);
+  g.fillStyle = b.wood; g.fillRect(0, 0, 256, 512);
+  // Subtle wood highlight down the spine/face
+  const gr = g.createLinearGradient(0, 0, 256, 0);
+  gr.addColorStop(0, "rgba(60,30,8,0.18)");
+  gr.addColorStop(0.5, "rgba(255,245,220,0.16)");
+  gr.addColorStop(1, "rgba(60,30,8,0.18)");
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 512);
+  // Straight English willow grains
+  for (let i = 0; i < 12; i++) {
+    g.strokeStyle = "rgba(85,45,12,0.26)";
+    g.lineWidth = 1.6;
+    const x = 14 + i * 21;
+    g.beginPath(); g.moveTo(x, 0); g.bezierCurveTo(x + 6, 170, x - 5, 340, x + 2, 512); g.stroke();
+  }
+  for (let i = 0; i < 420; i++) { g.fillStyle = "rgba(90,50,15,0.1)"; g.fillRect(rr() * 256, rr() * 512, 1.5, 10 + rr() * 26); }
+  // V-splice at shoulders
+  g.fillStyle = "rgba(70,35,10,0.22)";
+  g.beginPath(); g.moveTo(110, 0); g.lineTo(146, 0); g.lineTo(128, 72); g.closePath(); g.fill();
+  // Pro sculpted sticker
+  g.fillStyle = b.sticker;
+  g.beginPath(); g.moveTo(0, 34); g.lineTo(256, 4); g.lineTo(256, 218); g.lineTo(0, 254); g.fill();
+  g.fillStyle = b.accent;
+  g.beginPath(); g.moveTo(0, 262); g.lineTo(256, 226); g.lineTo(256, 242); g.lineTo(0, 280); g.fill();
+  g.fillStyle = "rgba(255,255,255,0.18)";
+  g.beginPath(); g.moveTo(0, 42); g.lineTo(256, 12); g.lineTo(256, 30); g.lineTo(0, 62); g.fill();
+  g.save();
+  g.translate(128, 130); g.rotate(-Math.PI / 2);
+  g.fillStyle = b.accent; g.font = `800 72px ${FONT}`; g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillText(b.name.toUpperCase(), 0, 4, 198);
+  g.restore();
+  // Sweet-spot knock marks
+  g.fillStyle = "rgba(170,35,35,0.22)";
+  [[118, 365], [140, 392], [112, 412], [134, 345]].forEach(([x, y]) => { g.beginPath(); g.arc(x, y, 10, 0, 7); g.fill(); });
+  // Toe guard band
+  g.fillStyle = "#191c20";
+  g.fillRect(0, 488, 256, 24);
   return tex(c, 8);
 }
 

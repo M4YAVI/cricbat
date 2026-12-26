@@ -4,10 +4,14 @@ import { BATS, teamById, venueById } from "../data/teams";
 import { applyBall, createMatch, DIFFS, maxWkts, nextOver, recordUser, simInnings, type BallEvent, type Match, type MatchConfig, type Series, type SimInnings, type Tournament } from "./match";
 
 export type Screen = "home" | "quick" | "series" | "league" | "challenges" | "locker" | "settings" | "toss" | "chase" | "match" | "result";
+export type CamMode = "third" | "first";
+export type ScrollMode = "swing" | "zoom";
 
 export interface Settings {
   difficulty: number;
   sens: number;
+  camMode: CamMode;
+  scrollMode: ScrollMode;
   invertScroll: boolean;
   autoRun: boolean;
   lookAssist: boolean;
@@ -24,8 +28,9 @@ export interface Hud {
   call: Call | null;
   line: string;
   timing: { v: number; q: string; name: string; id: number } | null;
-  speed: { kph: number; name: string } | null;
+  speed: { kph: number; name: string; move?: string } | null;
   aim: string;
+  foot: "Front foot" | "Back foot" | "Balanced";
   heat: number;
   zone: number;
   review: number; // seconds left to review, 0 = closed
@@ -37,7 +42,38 @@ export interface Hud {
 }
 export interface Result { won: boolean | null; title: string; detail: string; opp: { runs: number; wkts: number; balls: number } | null; unlocked: string[] }
 
-const hud0: Hud = { phase: "idle", call: null, line: "", timing: null, speed: null, aim: "Straight", heat: 0, zone: 0, review: 0, drs: null, overCard: null, newBat: null, running: 0, locked: false };
+const hud0: Hud = {
+  phase: "idle",
+  call: null,
+  line: "",
+  timing: null,
+  speed: null,
+  aim: "Straight",
+  foot: "Balanced",
+  heat: 0,
+  zone: 0,
+  review: 0,
+  drs: null,
+  overCard: null,
+  newBat: null,
+  running: 0,
+  locked: false,
+};
+
+const defaultSettings: Settings = {
+  difficulty: 0,
+  sens: 1,
+  camMode: "third",
+  scrollMode: "swing",
+  invertScroll: false,
+  autoRun: true,
+  lookAssist: true,
+  volume: 0.85,
+  crowd: 0.7,
+  voice: false,
+  shadows: true,
+  fov: 54,
+};
 
 interface Store {
   screen: Screen;
@@ -76,7 +112,7 @@ export const useGame = create<Store>()(
   persist(
     (set, get) => ({
       screen: "home",
-      settings: { difficulty: 0, sens: 1, invertScroll: false, autoRun: true, lookAssist: true, volume: 0.8, crowd: 0.7, voice: false, shadows: true, fov: 62 },
+      settings: defaultSettings,
       career: career0,
       bat: "academy",
       done: [],
@@ -157,7 +193,6 @@ export const useGame = create<Store>()(
         let detail = `${U.short} ${m.score}/${m.wkts}  ·  ${O.short} ${m.target !== null ? (o ? `${o.score}/${o.wkts}` : m.target - 1) : `${o!.score}/${o!.wkts}`}`;
         if (m.cfg.kind === "challenge" && won && !st.done.includes(m.cfg.challengeId!)) patch.done = [...st.done, m.cfg.challengeId!];
         const kind = m.cfg.kind === "super" ? m.cfg.parent : m.cfg.kind;
-        // league ties stay ties (one point each); everything else waits for the super over
         const settled = won !== null || (kind === "league" && st.tournament?.stage === "group") || m.cfg.kind === "super";
         if (kind === "series" && st.series && settled) patch.series = { ...st.series, results: [...st.series.results, won ? "w" : won === null ? "t" : "l"] };
         if (kind === "league" && st.tournament && settled) {
@@ -168,7 +203,6 @@ export const useGame = create<Store>()(
           if (t.stage === "done" && t.champion === t.user) { c.titles.push(`${t.comp}:${t.overs}`); detail += "  ·  Champions!"; }
         }
         const now = unlocked(c).filter((b) => !before.includes(b));
-        // runs were banked ball by ball, so also surface bats crossed during this innings
         const runsIn = m.bat.reduce((a, b) => a + b.runs, 0), sixIn = m.bat.reduce((a, b) => a + b.sixes, 0);
         for (const b of BATS) {
           if (b.need.stat === "runs" && b.need.n > 0 && c.runs >= b.need.n && c.runs - runsIn < b.need.n) now.push(b.id);
@@ -183,7 +217,15 @@ export const useGame = create<Store>()(
       },
     }),
     {
-      name: "middle-it-v1",
+      name: "middle-it-v2",
+      merge: (persisted, current) => {
+        const p = (persisted ?? {}) as Partial<Store>;
+        return {
+          ...current,
+          ...p,
+          settings: { ...defaultSettings, ...(p.settings ?? {}) },
+        };
+      },
       partialize: (s) => ({ settings: s.settings, career: s.career, bat: s.bat, done: s.done, tournament: s.tournament, series: s.series, last: s.last, heroTeam: s.heroTeam }),
     },
   ),

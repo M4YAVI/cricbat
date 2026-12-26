@@ -14,10 +14,19 @@ function Radar() {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => { engine.radar = ref.current; return () => { engine.radar = null; }; }, []);
   const aim = useGame((s) => s.hud.aim);
+  const foot = useGame((s) => s.hud.foot);
+  const camMode = useGame((s) => s.settings.camMode ?? "third");
   return (
     <div className="flex flex-col items-center">
       <canvas ref={ref} width={300} height={300} className="size-[118px] md:size-[150px]" />
-      <div className="-mt-1 rounded-[3px] bg-board px-2.5 py-0.5 font-display text-lg leading-tight font-bold">Aim: {aim}</div>
+      <div className="-mt-1 flex items-center gap-2 rounded-[3px] bg-board px-2.5 py-0.5 font-display text-lg leading-tight font-bold">
+        <span>Aim: {aim}</span>
+        <span className="text-xs font-sans font-normal text-dust">· {foot}</span>
+      </div>
+      <div className="mt-1 rounded-[3px] bg-board/80 px-2 py-0.5 text-xs text-dust">
+        <kbd className="mr-1 rounded-[2px] bg-chalk/90 px-1 font-display font-bold text-board">C</kbd>
+        {camMode === "third" ? "3rd-Person Pro" : "1st-Person Helmet"}
+      </div>
     </div>
   );
 }
@@ -118,6 +127,7 @@ export default function Hud() {
   const m = useGame((s) => s.match);
   const hud = useGame((s) => s.hud);
   const paused = useGame((s) => s.paused);
+  const camMode = useGame((s) => s.settings.camMode ?? "third");
   const ring = useGame((s) => s.settings.difficulty) < 2;
   if (!m) return null;
   const drs = hud.phase === "drs";
@@ -127,15 +137,27 @@ export default function Hud() {
     <div className="pointer-events-none absolute inset-0">
       {!drs && (
         <>
-          {/* helmet peak */}
-          <svg className="absolute inset-x-0 top-0 h-[5vh] w-full" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden><path d="M0 0H100V9C78 2 22 2 0 9Z" fill="#0a120e" /></svg>
-                    <div className="absolute top-3 left-3 flex flex-col items-start gap-1.5 md:top-6 md:left-6">
+          {/* helmet peak shown only in first-person helmet cam */}
+          {camMode === "first" && (
+            <svg className="absolute inset-x-0 top-0 h-[5vh] w-full" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden>
+              <path d="M0 0H100V9C78 2 22 2 0 9Z" fill="#0a120e" />
+            </svg>
+          )}
+          <div className="absolute top-3 left-3 flex flex-col items-start gap-1.5 md:top-6 md:left-6">
             <Radar />
-            {hud.speed && <div className="rise flex items-center gap-2.5 rounded-[4px] bg-board/95 p-1.5 pr-3"><Slot className="h-9 px-2 text-2xl">{hud.speed.kph}</Slot><div className="leading-tight"><div className="text-xs text-dust">km/h</div><div className="font-display text-xl leading-none font-bold">{hud.speed.name}</div></div></div>}
+            {hud.speed && (
+              <div className="rise flex items-center gap-2.5 rounded-[4px] bg-board/95 p-1.5 pr-3">
+                <Slot className="h-9 px-2 text-2xl">{hud.speed.kph}</Slot>
+                <div className="leading-tight">
+                  <div className="text-xs text-dust">km/h{hud.speed.move ? ` · ${hud.speed.move}` : ""}</div>
+                  <div className="font-display text-xl leading-none font-bold">{hud.speed.name}</div>
+                </div>
+              </div>
+            )}
             {m.freeHit && <div className="rounded-[4px] bg-brass px-3 py-1 font-display text-2xl leading-none font-extrabold text-[#1b1a10]">Free hit</div>}
-            {hud.running > 0 && <div className="rounded-[4px] bg-chalk px-3 py-1 font-display text-2xl leading-none font-bold text-board">Running {hud.running}. Click for one more</div>}
+            {hud.running > 0 && <div className="rounded-[4px] bg-chalk px-3 py-1 font-display text-2xl leading-none font-bold text-board">Running {hud.running}. Click or Space for one more</div>}
           </div>
-          <i className="absolute top-1/2 left-1/2 size-1.5 -translate-1/2 rounded-full bg-white/80 shadow-[0_0_0_1.5px_rgba(0,0,0,0.4)]" />
+          {camMode === "first" && <i className="absolute top-1/2 left-1/2 size-1.5 -translate-1/2 rounded-full bg-white/80 shadow-[0_0_0_1.5px_rgba(0,0,0,0.4)]" />}
           <div className="absolute top-3 right-3 md:top-6 md:right-6"><Timing /></div>
         </>
       )}
@@ -163,14 +185,15 @@ export default function Hud() {
       )}
       {hud.newBat && <div className="rise absolute bottom-[150px] left-1/2 -translate-x-1/2 rounded-[4px] bg-chalk px-5 py-2 text-center font-display text-2xl font-bold text-board">{hud.newBat}</div>}
       {fresh && !c && (
-        <div className="absolute bottom-[150px] left-3 w-max max-w-[60vw] rounded-[5px] bg-board/90 px-4 py-3 md:left-6">
+        <div className="absolute bottom-[148px] left-3 w-max max-w-[65vw] rounded-[5px] bg-board/92 px-4 py-3 md:left-6">
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[15px]">
-            <dt><Key>Scroll down</Key></dt><dd>Hit it along the ground</dd>
-            <dt><Key>Scroll up</Key></dt><dd>Hit it in the air</dd>
-            {ring && <><dt><Key>Ring</Key></dt><dd>Scroll when it closes and turns green</dd></>}
-            <dt><Key>Mouse</Key></dt><dd>Look where you want the ball to go</dd>
-            <dt><Key>A D W S</Key></dt><dd>Move around the crease</dd>
-            <dt><Key>Click</Key></dt><dd>Run, or skip the wait between balls</dd>
+            <dt><Key>Left Click</Key><Key>Scroll ↓</Key></dt><dd>Grounded shot (drive, cut, pull, flick)</dd>
+            <dt><Key>Right Click</Key><Key>Scroll ↑</Key></dt><dd>Lofted power shot (sixes, hooks, ramps)</dd>
+            <dt><Key>E</Key><Key>Mid Click</Key></dt><dd>Defensive block</dd>
+            {ring && <><dt><Key>Ring</Key></dt><dd>Strike when the ring closes and turns green</dd></>}
+            <dt><Key>Mouse</Key></dt><dd>Steer 360° shot aim arrow</dd>
+            <dt><Key>W A S D</Key></dt><dd>Front/back footwork and crease position</dd>
+            <dt><Key>C</Key></dt><dd>Switch 3rd-Person Pro / 1st-Person Helmet camera</dd>
           </dl>
         </div>
       )}
@@ -183,7 +206,7 @@ const Key = ({ children }: { children: string }) => <kbd className="mr-1 inline-
 
 export function lockPointer() {
   const el = document.getElementById("stage") as (HTMLElement & { requestPointerLock?: () => Promise<void> | void }) | null;
-  try { const r = el?.requestPointerLock?.(); if (r && "catch" in r) r.catch(() => {}); } catch { /* sandboxed frames refuse; plain mouse movement still works */ }
+  try { const r = el?.requestPointerLock?.(); if (r && "catch" in r) r.catch(() => {}); } catch { /* plain mouse aiming works seamlessly as fallback */ }
 }
 
 function Pause() {

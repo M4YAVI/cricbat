@@ -35,7 +35,7 @@ export function Home() {
       <section className="rise absolute inset-x-0 bottom-0 flex max-h-[70dvh] flex-col bg-board/95 md:inset-y-0 md:right-auto md:max-h-none md:w-[min(500px,50vw)]">
         <div className="px-5 pt-5 pb-4 md:px-8 md:pt-[4vh]">
           <h1 className="font-display text-7xl leading-[0.8] font-extrabold md:text-[clamp(84px,11vh,124px)]">Middle It</h1>
-          <p className="mt-3 max-w-[38ch] text-dust">First-person cricket. Look with the mouse, swing with the scroll wheel.</p>
+          <p className="mt-3 max-w-[38ch] text-dust">Pro 3D cricket. Aim 360° with the mouse, strike with clicks or scroll wheel, press C to toggle 3rd/1st-person camera.</p>
         </div>
         <nav className="scroll min-h-0 flex-1 border-t-2 border-rule">
           {rows.map(([a, b, f, n], i) => (
@@ -224,13 +224,25 @@ export function SettingsForm() {
   return (
     <div className="space-y-5">
       <Difficulty />
-      {Range({ k: "sens", l: "Mouse sensitivity", min: 0.3, max: 2.5, step: 0.05 })}
-      {Range({ k: "fov", l: "Field of view", min: 50, max: 80, step: 1 })}
+      <Pick
+        label="Camera view (press C in match)"
+        value={s.camMode ?? "third"}
+        options={[{ v: "third" as const, l: "3rd-Person Pro" }, { v: "first" as const, l: "1st-Person Helmet" }]}
+        onChange={(v) => set({ camMode: v })}
+      />
+      <Pick
+        label="Scroll wheel behavior"
+        value={s.scrollMode ?? "swing"}
+        options={[{ v: "swing" as const, l: "Swing & Zoom" }, { v: "zoom" as const, l: "Zoom only" }]}
+        onChange={(v) => set({ scrollMode: v })}
+      />
+      {Range({ k: "sens", l: "Mouse aim sensitivity", min: 0.3, max: 2.5, step: 0.05 })}
+      {Range({ k: "fov", l: "Field of view", min: 44, max: 76, step: 1 })}
       {Range({ k: "volume", l: "Volume", min: 0, max: 1, step: 0.05 })}
       {Range({ k: "crowd", l: "Crowd noise", min: 0, max: 1, step: 0.05 })}
-      {Check({ k: "invertScroll", l: "Flip scroll direction", d: "Scroll down goes in the air, scroll up stays on the ground" })}
+      {Check({ k: "invertScroll", l: "Flip scroll direction", d: "Scroll down plays lofted shots, scroll up plays along the ground" })}
       {Check({ k: "autoRun", l: "Partner calls the safe runs", d: "Turn off to run every single yourself by clicking" })}
-      {Check({ k: "lookAssist", l: "Follow the ball after I hit it", d: "Your mouse always takes over when you move it" })}
+      {Check({ k: "lookAssist", l: "Follow the ball after I hit it", d: "Broadcast ball tracking in 3rd-person and follow look in 1st-person" })}
       {Check({ k: "voice", l: "Spoken commentary", d: "Uses your browser's voice" })}
       {Check({ k: "shadows", l: "Shadows", d: "Turn off if the game runs slowly" })}
     </div>
