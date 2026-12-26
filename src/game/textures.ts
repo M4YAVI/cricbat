@@ -177,6 +177,174 @@ export function ballTexture(white = true) {
   return t;
 }
 
+let cachedFabricBump: THREE.CanvasTexture | null = null;
+/** Shared micro-mesh athletic fabric bump map for realistic jersey & trouser shading */
+export function fabricBumpTexture() {
+  if (cachedFabricBump) return cachedFabricBump;
+  const [c, g] = canvas(128, 128);
+  g.fillStyle = "#808080";
+  g.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 4) {
+    for (let x = 0; x < 128; x += 4) {
+      const alt = ((x + y) / 4) % 2 === 0;
+      g.fillStyle = alt ? "#969696" : "#6c6c6c";
+      g.fillRect(x, y, 2, 2);
+      g.fillStyle = alt ? "#747474" : "#8c8c8c";
+      g.fillRect(x + 2, y + 2, 2, 2);
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(8, 8);
+  cachedFabricBump = t;
+  return t;
+}
+
+let cachedLeatherBump: THREE.CanvasTexture | null = null;
+/** Shared pebble-grain leather bump map for pro pads, gloves, boots, and ball */
+export function leatherBumpTexture() {
+  if (cachedLeatherBump) return cachedLeatherBump;
+  seed = 109;
+  const [c, g] = canvas(128, 128);
+  g.fillStyle = "#808080";
+  g.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 1600; i++) {
+    const shade = Math.floor(105 + rr() * 46);
+    g.fillStyle = `rgb(${shade},${shade},${shade})`;
+    g.beginPath();
+    g.arc(rr() * 128, rr() * 128, 1 + rr() * 1.4, 0, Math.PI * 2);
+    g.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(4, 4);
+  cachedLeatherBump = t;
+  return t;
+}
+
+/** Realistic athletic face texture wrapped on SphereGeometry (face centered at U=0.25 -> +Z after rotateY(-PI/2)) */
+export function faceTexture(skin: string, hair: string, hasBeard: boolean) {
+  const [c, g] = canvas(512, 256);
+  // Base warm skin fill
+  g.fillStyle = skin;
+  g.fillRect(0, 0, 512, 256);
+
+  // Subtle facial subsurface warmth around cheeks & nose, cooler shadow under jaw/brow
+  const cx = 256; // Center of face (+Z on sphere with UV seam at -Z)
+  const cheekG = g.createRadialGradient(cx, 138, 12, cx, 138, 96);
+  cheekG.addColorStop(0, "rgba(220, 95, 75, 0.14)");
+  cheekG.addColorStop(1, "rgba(0, 0, 0, 0)");
+  g.fillStyle = cheekG;
+  g.fillRect(0, 0, 512, 256);
+
+  // Hairline & back/sides athletic fade
+  g.fillStyle = hair;
+  g.fillRect(0, 0, 512, 68);
+  // Natural forehead hairline curve
+  g.fillStyle = skin;
+  g.beginPath();
+  g.ellipse(cx, 84, 72, 34, 0, 0, Math.PI * 2);
+  g.fill();
+  // Sideburns & short fade down sides/back of head
+  g.fillStyle = hair;
+  g.globalAlpha = 0.85;
+  g.fillRect(0, 58, 160, 88);
+  g.fillRect(352, 58, 160, 88);
+  g.fillRect(160, 62, 18, 52);
+  g.fillRect(334, 62, 18, 52);
+  g.globalAlpha = 1;
+
+  // Orbital eye socket subtle shading
+  for (const s of [-1, 1]) {
+    const ex = cx + s * 32;
+    const ey = 122;
+    const sock = g.createRadialGradient(ex, ey, 4, ex, ey, 22);
+    sock.addColorStop(0, "rgba(40, 20, 12, 0.24)");
+    sock.addColorStop(1, "rgba(40, 20, 12, 0)");
+    g.fillStyle = sock;
+    g.beginPath(); g.arc(ex, ey, 22, 0, Math.PI * 2); g.fill();
+
+    // Sculpted eyebrow
+    g.strokeStyle = hair;
+    g.lineWidth = 4.5;
+    g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(ex - s * 15, ey - 14);
+    g.quadraticCurveTo(ex, ey - 19, ex + s * 16, ey - 12);
+    g.stroke();
+
+    // Almond eye (sclera + dark iris + pupil + bright specular catchlight!)
+    g.fillStyle = "#f2efe8";
+    g.beginPath();
+    g.ellipse(ex, ey, 11.5, 5.5, 0, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#2b1c12";
+    g.beginPath();
+    g.arc(ex, ey, 4.8, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#0b0908";
+    g.beginPath();
+    g.arc(ex, ey, 2.5, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#ffffff";
+    g.beginPath();
+    g.arc(ex + 1.8, ey - 1.5, 1.3, 0, Math.PI * 2);
+    g.fill();
+    // Upper eyelid crease
+    g.strokeStyle = "rgba(25, 14, 10, 0.65)";
+    g.lineWidth = 2;
+    g.beginPath();
+    g.ellipse(ex, ey - 0.5, 12, 6, 0, Math.PI * 1.08, Math.PI * 1.92);
+    g.stroke();
+  }
+
+  // Nose bridge highlight & subtle nostril shading
+  g.fillStyle = "rgba(255, 240, 220, 0.14)";
+  g.fillRect(cx - 4, 120, 8, 32);
+  g.fillStyle = "rgba(35, 18, 10, 0.28)";
+  g.beginPath();
+  g.ellipse(cx - 7, 154, 4.5, 2.5, 0.2, 0, Math.PI * 2);
+  g.ellipse(cx + 7, 154, 4.5, 2.5, -0.2, 0, Math.PI * 2);
+  g.fill();
+
+  // Natural athletic beard / trimmed stubble
+  if (hasBeard) {
+    g.fillStyle = hair;
+    g.globalAlpha = 0.72;
+    g.beginPath();
+    g.moveTo(cx - 78, 138);
+    g.quadraticCurveTo(cx - 62, 176, cx - 22, 168);
+    g.quadraticCurveTo(cx, 163, cx + 22, 168);
+    g.quadraticCurveTo(cx + 62, 176, cx + 78, 138);
+    g.lineTo(cx + 82, 232);
+    g.lineTo(cx - 82, 232);
+    g.closePath();
+    g.fill();
+    g.globalAlpha = 1;
+  }
+
+  // Realistic lips
+  g.fillStyle = "rgba(130, 56, 48, 0.55)";
+  g.beginPath();
+  g.ellipse(cx, 178, 16, 4.5, 0, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = "rgba(45, 18, 14, 0.6)";
+  g.lineWidth = 1.6;
+  g.beginPath();
+  g.moveTo(cx - 15, 178);
+  g.quadraticCurveTo(cx, 180, cx + 15, 178);
+  g.stroke();
+
+  // Subtle neck/chin shadow
+  const chinG = g.createLinearGradient(0, 204, 0, 256);
+  chinG.addColorStop(0, "rgba(0,0,0,0)");
+  chinG.addColorStop(1, "rgba(0,0,0,0.34)");
+  g.fillStyle = chinG;
+  g.fillRect(0, 204, 512, 52);
+
+  return tex(c, 4);
+}
+
 /** Flat swatch for menus */
 export function kitSwatch(k: Kit, num = 7): string {
   const [c, g] = canvas(512, 256);

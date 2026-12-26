@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { teamById, venueById, type Venue } from "../data/teams";
 import { engine, uniforms } from "../game/engine";
-import { CENTRE_Z } from "../game/physics";
+import { CENTRE_Z, PITCH, RING } from "../game/physics";
 import { useGame } from "../game/store";
 import { adTexture, grainTexture, outfieldTexture, pitchTexture, discTexture } from "../game/textures";
 
@@ -32,6 +32,17 @@ function Sky({ v }: { v: Venue }) {
 }`,
   }), [s, v.time]);
   return <mesh material={mat} position={[0, -6, CENTRE_Z]}><sphereGeometry args={[430, 32, 20]} /></mesh>;
+}
+
+/** Walk `s` metres round the 30-yard circle: two semicircles joined by straights */
+function ringPoint(s: number): [number, number] {
+  const half = Math.PI * RING;
+  if (s < half) { const a = s / RING; return [Math.cos(a) * RING, Math.sin(a) * RING]; }
+  s -= half;
+  if (s < PITCH) return [-RING, -s];
+  s -= PITCH;
+  if (s < half) { const a = s / RING; return [-Math.cos(a) * RING, -PITCH - Math.sin(a) * RING]; }
+  return [RING, -PITCH + (s - half)];
 }
 
 const ROWS = 15;
@@ -151,7 +162,59 @@ export default function Stadium() {
   const v = venueById(vid), sky = SKY[v.time], kit = teamById(tid).kit, night = v.time === "night" || v.time === "dusk";
   const colors = useMemo(() => [kit.base, kit.alt, kit.trim], [kit]);
   const scene = useThree((s) => s.scene);
+  const gl = useThree((s) => s.gl);
   useEffect(() => { scene.fog = new THREE.Fog(sky.fog, 150, 520); }, [scene, sky.fog]);
+
+  // Procedural Stadium PBR Environment Map via PMREMGenerator for realistic reflections on helmets, skin, fabric, and ball
+  useEffect(() => {
+    const pmrem = new THREE.PMREMGenerator(gl);
+    pmrem.compileEquirectangularShader();
+    const envScene = new THREE.Scene();
+    const domeGeo = new THREE.SphereGeometry(20, 24, 16);
+    const domeMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      uniforms: {
+        uTop: { value: new THREE.Color(sky.top) },
+        uMid: { value: new THREE.Color(sky.mid) },
+        uGnd: { value: new THREE.Color(sky.gnd) },
+      },
+      vertexShader: "varying vec3 vP; void main(){ vP=normalize(position); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }",
+      fragmentShader: `varying vec3 vP; uniform vec3 uTop,uMid,uGnd;
+        void main(){
+          float y = vP.y;
+          vec3 col = y > 0.0 ? mix(uMid, uTop, smoothstep(0.0, 0.75, y)) : mix(uMid * 0.7, uGnd * 0.65, smoothstep(0.0, -0.5, y));
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+    });
+    envScene.add(new THREE.Mesh(domeGeo, domeMat));
+    // Bright studio/floodlight specular bounce cards so helmets, grilles, and skin catch realistic highlights
+    const lightMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(sky.sun).multiplyScalar(night ? 4.2 : 3.2) });
+    const cardGeo = new THREE.PlaneGeometry(5.5, 3.2);
+    const lightPositions: [number, number, number][] = [
+      [-9, 11, 7],
+      [9, 11, 7],
+      [-9, 11, -9],
+      [9, 11, -9],
+    ];
+    for (const [lx, ly, lz] of lightPositions) {
+      const m = new THREE.Mesh(cardGeo, lightMat);
+      m.position.set(lx, ly, lz);
+      m.lookAt(0, 0, 0);
+      envScene.add(m);
+    }
+    const rt = pmrem.fromScene(envScene, 0.04);
+    scene.environment = rt.texture;
+    scene.environmentIntensity = night ? 0.75 : 0.68;
+    domeGeo.dispose();
+    domeMat.dispose();
+    cardGeo.dispose();
+    lightMat.dispose();
+    pmrem.dispose();
+    return () => {
+      rt.dispose();
+      scene.environment = null;
+    };
+  }, [gl, scene, sky.top, sky.mid, sky.gnd, sky.sun, night]);
   const grass = useMemo(() => outfieldTexture(v), [v]), pitch = useMemo(() => pitchTexture(v), [v]), ads = useMemo(() => adTexture(), []);
   const grain = useMemo(() => { const t = grainTexture("#b4b4b4", "#505050", 5200); t.repeat.set(90, 90); return t; }, []);
   const glow = useMemo(() => discTexture("rgba(255,255,255,1)"), []);
@@ -180,7 +243,7 @@ export default function Stadium() {
       <mesh rotation-x={-Math.PI / 2} position={[0, -0.6, CENTRE_Z]}><circleGeometry args={[430, 48]} /><meshLambertMaterial color={night ? "#1c2a22" : "#6f8a58"} /></mesh>
       <mesh rotation-x={-Math.PI / 2} position={[0, 0.012, -10.06]} receiveShadow><planeGeometry args={[4, 24]} /><meshStandardMaterial map={pitch} roughness={0.95} polygonOffset polygonOffsetFactor={-2} polygonOffsetUnits={-2} /></mesh>
       {/* 30-yard circle */}
-      {useMemo(() => Array.from({ length: 48 }, (_, i) => { const a = (i / 48) * 6.283; return <mesh key={i} position={[Math.sin(a) * 27.4, 0.015, Math.cos(a) * 27.4 + CENTRE_Z]} rotation={[-Math.PI / 2, 0, 0]}><circleGeometry args={[0.16, 10]} /><meshBasicMaterial color="#f4f2e6" /></mesh>; }), [])}
+      {useMemo(() => Array.from({ length: 58 }, (_, i) => { const [x, z] = ringPoint((i / 58) * (2 * Math.PI * RING + 2 * PITCH)); return <mesh key={i} position={[x, 0.015, z]} rotation={[-Math.PI / 2, 0, 0]}><circleGeometry args={[0.16, 10]} /><meshBasicMaterial color="#f4f2e6" /></mesh>; }), [])}
       {/* rope */}
       <mesh rotation-x={-Math.PI / 2} position={[0, 0.1, CENTRE_Z]}><torusGeometry args={[R, 0.13, 8, 140]} /><meshLambertMaterial color={kit.trim} emissive={kit.trim} emissiveIntensity={0.25} /></mesh>
       {/* boards */}

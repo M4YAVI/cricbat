@@ -1,18 +1,21 @@
 import { teamById, teamsIn, type BowlType, type CompId, type Team } from "../data/teams";
 
-export const DIFFS = [
-  { name: "Rookie", ts: 0.52, window: 0.2, opp: 0.86, field: 0.8, note: "Slow ball, timing ring, forgiving bat" },
-  { name: "Pro", ts: 0.64, window: 0.165, opp: 1.03, field: 0.92, note: "Timing ring on, fielders wake up" },
-  { name: "Elite", ts: 0.8, window: 0.135, opp: 1.16, field: 1, note: "No ring. Pitch marker only" },
-  { name: "Legend", ts: 1, window: 0.115, opp: 1.26, field: 1.08, note: "Real speed. No help at all" },
-];
+export const REALISM = {
+  name: "Realistic Match",
+  window: 0.185,
+  opp: 1.16,
+  field: 1.06,
+  note: "Real pace and bounce, full-size grounds, legal fields. Timing and aim decide the shot, not luck.",
+};
+
+export const DIFFS = [REALISM];
 
 export interface MatchConfig {
   user: string;
   opp: string;
   overs: number;
   venue: string;
-  kind: "quick" | "series" | "league" | "challenge" | "nets" | "super";
+  kind: "quick" | "series" | "league" | "challenge" | "nets" | "bowl_nets" | "super";
   label: string;
   parent?: "quick" | "series" | "league";
   start?: { score: number; wkts: number; balls: number; target: number };
@@ -22,6 +25,7 @@ export interface MatchConfig {
 export interface BatCard { name: string; runs: number; balls: number; fours: number; sixes: number; how: string | null; in: boolean; lefty: boolean; bat: number; idx: number }
 export interface BowlCard { name: string; type: BowlType; skill: number; balls: number; runs: number; wkts: number; idx: number }
 export interface Shot { x: number; z: number; runs: number; out?: boolean }
+export interface PitchSpot { x: number; z: number; runs: number; out?: boolean; spin: boolean; name: string }
 export interface Match {
   cfg: MatchConfig;
   target: number | null;
@@ -42,6 +46,7 @@ export interface Match {
   curOver: number;
   freeHit: boolean;
   shots: Shot[];
+  pitches: PitchSpot[];
   partnership: { r: number; b: number };
   done: boolean;
   startBalls: number;
@@ -54,6 +59,7 @@ export interface BallEvent {
   wide?: boolean;
   noball?: boolean;
   shot?: { x: number; z: number };
+  pitch?: PitchSpot;
 }
 
 export function pickBowler(m: Match): number {
@@ -76,8 +82,9 @@ export function pickBowler(m: Match): number {
 }
 
 export function createMatch(cfg: MatchConfig, target: number | null, oppInnings: SimInnings | null): Match {
-  const u = teamById(cfg.user);
-  const o = teamById(cfg.opp);
+  const bowlMode = cfg.kind === "bowl_nets";
+  const u = teamById(bowlMode ? cfg.opp : cfg.user);
+  const o = teamById(bowlMode ? cfg.user : cfg.opp);
   const st = cfg.start;
   const w = st?.wkts ?? 0;
   const bat: BatCard[] = u.players.map((p, i) => ({ name: p.name, runs: 0, balls: 0, fours: 0, sixes: 0, how: i < w ? "out earlier" : null, in: i === w || i === w + 1, lefty: p.lefty, bat: p.bat, idx: i }));
@@ -85,7 +92,7 @@ export function createMatch(cfg: MatchConfig, target: number | null, oppInnings:
   const m: Match = {
     cfg, target: st?.target ?? target, oppInnings, bat, bowl, striker: w, non: w + 1, next: w + 2,
     score: st?.score ?? 0, wkts: w, balls: st?.balls ?? 0, extras: 0, bowler: 0, lastBowler: -1, over: [], overRuns: [], curOver: 0,
-    freeHit: false, shots: [], partnership: { r: 0, b: 0 }, done: false, startBalls: st?.balls ?? 0, reviews: 2,
+    freeHit: false, shots: [], pitches: [], partnership: { r: 0, b: 0 }, done: false, startBalls: st?.balls ?? 0, reviews: 2,
   };
   m.bowler = pickBowler(m);
   return m;
@@ -94,7 +101,7 @@ export function createMatch(cfg: MatchConfig, target: number | null, oppInnings:
 export const maxWkts = (m: Match) => m.cfg.maxWkts ?? 10;
 
 export function applyBall(prev: Match, e: BallEvent): { m: Match; overDone: boolean } {
-  const m: Match = { ...prev, bat: prev.bat.map((b) => ({ ...b })), bowl: prev.bowl.map((b) => ({ ...b })), over: [...prev.over], overRuns: [...prev.overRuns], shots: [...prev.shots], partnership: { ...prev.partnership } };
+  const m: Match = { ...prev, bat: prev.bat.map((b) => ({ ...b })), bowl: prev.bowl.map((b) => ({ ...b })), over: [...prev.over], overRuns: [...prev.overRuns], shots: [...prev.shots], pitches: [...prev.pitches], partnership: { ...prev.partnership } };
   const s = m.bat[m.striker];
   const b = m.bowl[m.bowler];
   const extra = e.wide || e.noball ? 1 : 0;
@@ -113,6 +120,7 @@ export function applyBall(prev: Match, e: BallEvent): { m: Match; overDone: bool
   }
   if (!e.wide && !e.noball) { m.balls++; b.balls++; }
   if (e.shot) m.shots.push({ ...e.shot, runs: e.runs, out: !!e.wicket });
+  if (e.pitch) m.pitches.push(e.pitch);
   m.over.push(e.wicket ? "W" : e.wide ? "Wd" : e.noball ? (e.runs ? `N${e.runs}` : "Nb") : String(e.runs));
   if (e.wide || e.noball) { if (e.noball) m.freeHit = true; } else m.freeHit = false;
   if (e.runs % 2 === 1) [m.striker, m.non] = [m.non, m.striker];
@@ -137,7 +145,7 @@ export function applyBall(prev: Match, e: BallEvent): { m: Match; overDone: bool
     overDone = true;
     m.overRuns.push(m.curOver);
   }
-  if (m.cfg.kind !== "nets" && (m.wkts >= maxWkts(m) || m.balls >= m.cfg.overs * 6 || (m.target !== null && m.score >= m.target))) {
+  if (m.cfg.kind !== "nets" && m.cfg.kind !== "bowl_nets" && (m.wkts >= maxWkts(m) || m.balls >= m.cfg.overs * 6 || (m.target !== null && m.score >= m.target))) {
     m.done = true;
     if (!overDone && m.curOver) m.overRuns.push(m.curOver);
   }

@@ -1,17 +1,13 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { BATS, teamById, venueById } from "../data/teams";
-import { applyBall, createMatch, DIFFS, maxWkts, nextOver, recordUser, simInnings, type BallEvent, type Match, type MatchConfig, type Series, type SimInnings, type Tournament } from "./match";
+import { applyBall, createMatch, maxWkts, nextOver, REALISM, recordUser, simInnings, type BallEvent, type Match, type MatchConfig, type Series, type SimInnings, type Tournament } from "./match";
 
 export type Screen = "home" | "quick" | "series" | "league" | "challenges" | "locker" | "settings" | "toss" | "chase" | "match" | "result";
-export type CamMode = "third" | "first";
-export type ScrollMode = "swing" | "zoom";
 
 export interface Settings {
-  difficulty: number;
   sens: number;
-  camMode: CamMode;
-  scrollMode: ScrollMode;
+  pitchMarker: boolean;
   invertScroll: boolean;
   autoRun: boolean;
   lookAssist: boolean;
@@ -20,6 +16,19 @@ export interface Settings {
   voice: boolean;
   shadows: boolean;
   fov: number;
+  pace: number; // 1 = true speed
+  softAim: boolean;
+  footAssist: boolean;
+  aimArrow: boolean;
+  camMode: "first" | "broadcast";
+}
+export interface BowlHud {
+  style: "fast" | "off" | "leg";
+  variation: string;
+  variations: string[];
+  phase: "aim" | "meter" | "flight";
+  meter: number; // 0..1
+  lengthLabel: string;
 }
 export interface Career { matches: number; wins: number; runs: number; balls: number; fours: number; sixes: number; fifties: number; hundreds: number; best: number; longest: number; perfects: number; titles: string[] }
 export interface Call { id: number; title: string; sub?: string; tone: "six" | "four" | "out" | "info" }
@@ -27,10 +36,11 @@ export interface Hud {
   phase: string;
   call: Call | null;
   line: string;
-  timing: { v: number; q: string; name: string; id: number } | null;
-  speed: { kph: number; name: string; move?: string } | null;
+  timing: { v: number; q: string; name: string; id: number; u: number; h: number; exit: number } | null;
+  speed: { kph: number; name: string; move?: string; length?: string } | null;
   aim: string;
   foot: "Front foot" | "Back foot" | "Balanced";
+  fieldPlan: string;
   heat: number;
   zone: number;
   review: number; // seconds left to review, 0 = closed
@@ -39,6 +49,9 @@ export interface Hud {
   newBat: string | null;
   running: number;
   locked: boolean;
+  ducking: boolean;
+  scorecard: boolean;
+  bowlHud: BowlHud | null;
 }
 export interface Result { won: boolean | null; title: string; detail: string; opp: { runs: number; wkts: number; balls: number } | null; unlocked: string[] }
 
@@ -50,6 +63,7 @@ const hud0: Hud = {
   speed: null,
   aim: "Straight",
   foot: "Balanced",
+  fieldPlan: "Attacking New Ball",
   heat: 0,
   zone: 0,
   review: 0,
@@ -58,13 +72,14 @@ const hud0: Hud = {
   newBat: null,
   running: 0,
   locked: false,
+  ducking: false,
+  scorecard: false,
+  bowlHud: null,
 };
 
 const defaultSettings: Settings = {
-  difficulty: 0,
   sens: 1,
-  camMode: "third",
-  scrollMode: "swing",
+  pitchMarker: true,
   invertScroll: false,
   autoRun: true,
   lookAssist: true,
@@ -72,7 +87,12 @@ const defaultSettings: Settings = {
   crowd: 0.7,
   voice: false,
   shadows: true,
-  fov: 54,
+  fov: 68,
+  pace: 0.78,
+  softAim: true,
+  footAssist: true,
+  aimArrow: true,
+  camMode: "first",
 };
 
 interface Store {
@@ -131,7 +151,7 @@ export const useGame = create<Store>()(
       setSettings: (p) => set({ settings: { ...get().settings, ...p } }),
       setHud: (p) => set({ hud: { ...get().hud, ...p } }),
       open: (cfg) => {
-        const direct = cfg.kind === "challenge" || cfg.kind === "nets" || cfg.kind === "super";
+        const direct = cfg.kind === "challenge" || cfg.kind === "nets" || cfg.kind === "bowl_nets" || cfg.kind === "super";
         set({ setup: cfg, heroTeam: cfg.user, heroVenue: cfg.venue, result: null });
         if (direct) get().begin(false);
         else set({ screen: "toss" });
@@ -140,16 +160,17 @@ export const useGame = create<Store>()(
         const cfg = get().setup!;
         let target: number | null = null;
         let opp: SimInnings | null = null;
-        if (!batFirst && cfg.kind !== "nets" && !cfg.start) {
-          opp = simInnings(teamById(cfg.opp), teamById(cfg.user), cfg.overs, null, DIFFS[get().settings.difficulty].opp, cfg.maxWkts ?? 10);
+        if (!batFirst && cfg.kind !== "nets" && cfg.kind !== "bowl_nets" && !cfg.start) {
+          opp = simInnings(teamById(cfg.opp), teamById(cfg.user), cfg.overs, null, REALISM.opp, cfg.maxWkts ?? 10);
           target = opp.score + 1;
         }
         set({ match: createMatch(cfg, target, opp), hud: { ...hud0, heat: 0 }, paused: false, screen: "match", result: null });
       },
       ball: (e) => {
-        const r = applyBall(get().match!, e);
+        const prevM = get().match!;
+        const r = applyBall(prevM, e);
         const c = { ...get().career };
-        if (get().match!.cfg.kind !== "nets") {
+        if (prevM.cfg.kind !== "nets" && prevM.cfg.kind !== "bowl_nets") {
           c.runs += e.runs;
           if (!e.wide) c.balls++;
           if (e.boundary === 4) c.fours++;
@@ -163,7 +184,7 @@ export const useGame = create<Store>()(
         const m = get().match!;
         if (m.target !== null) get().finish(null);
         else {
-          const opp = simInnings(teamById(m.cfg.opp), teamById(m.cfg.user), m.cfg.overs, m.score + 1, DIFFS[get().settings.difficulty].opp, maxWkts(m));
+          const opp = simInnings(teamById(m.cfg.opp), teamById(m.cfg.user), m.cfg.overs, m.score + 1, REALISM.opp, maxWkts(m));
           set({ match: { ...m, oppInnings: opp }, screen: "chase" });
         }
       },
@@ -217,13 +238,32 @@ export const useGame = create<Store>()(
       },
     }),
     {
-      name: "middle-it-v2",
+      name: "middle-it-v3",
+      version: 2,
+      migrate: (persisted, version) => {
+        const p = (persisted ?? {}) as Partial<Pick<Store, "settings" | "career" | "bat" | "done" | "tournament" | "series" | "last" | "heroTeam">>;
+        const settings: Settings =
+          version < 2
+            ? { ...defaultSettings, ...(p.settings ?? {}), pitchMarker: true, pace: 0.78 }
+            : { ...defaultSettings, ...(p.settings ?? {}) };
+        return {
+          settings,
+          career: p.career ?? career0,
+          bat: p.bat ?? "academy",
+          done: p.done ?? [],
+          tournament: p.tournament ?? null,
+          series: p.series ?? null,
+          last: p.last ?? { overs: 5, user: "ind", opp: "aus" },
+          heroTeam: p.heroTeam ?? "ind",
+        };
+      },
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<Store>;
         return {
           ...current,
           ...p,
-          settings: { ...defaultSettings, ...(p.settings ?? {}) },
+          // saves from before the bat was in view used a narrower lens
+          settings: { ...defaultSettings, ...(p.settings ?? {}), ...(p.settings && p.settings.pace === undefined ? { fov: Math.max(68, p.settings.fov ?? 68) } : {}) },
         };
       },
       partialize: (s) => ({ settings: s.settings, career: s.career, bat: s.bat, done: s.done, tournament: s.tournament, series: s.series, last: s.last, heroTeam: s.heroTeam }),

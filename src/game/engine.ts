@@ -1,21 +1,31 @@
 import * as THREE from "three";
 import { awayKit, batById, teamById, venueById, type Venue } from "../data/teams";
 import { audio, speak } from "./audio";
+import { catchChance, DIVE_REACH, intercept, SPRINT, STAND_REACH, stopChance, THROW_V, type Intercept } from "./fielding";
+import { buildBattingGloves, FirstPersonArms, type GloveRig } from "./firstPersonArms";
 import { Humanoid, makeBat } from "./humanoid";
-import { DIFFS, maxWkts, oversText, type BallEvent, type Match } from "./match";
+import { maxWkts, oversText, REALISM, type BallEvent, type Match } from "./match";
 import {
   aimLabel,
+  BOWL_VARIATIONS,
   CENTRE_Z,
+  chooseFieldPlan,
   deliveryPos,
-  FIELDS,
   flightPath,
+  inRing,
+  keeperDepth,
   PITCH,
+  pitchLengthColor,
+  pitchLengthLabel,
   planDelivery,
+  planUserDelivery,
+  R_BALL,
   resolveHit,
   spotToWorld,
   STEP,
   timeAtZ,
   type Delivery,
+  type FieldPlanId,
   type HitResult,
   type Path,
   type ShotAnim,
@@ -40,6 +50,13 @@ interface Agent {
   d: number;
   react: number;
   busy: number;
+  hx: number; // home position for this field
+  hz: number;
+  v: number; // current running speed
+  cool: number; // can't touch the ball again yet (just fumbled)
+  dive: number; // seconds left on the ground
+  diveSide: number;
+  close: boolean; // slips, gully, bat-pad
 }
 interface Piece {
   m: THREE.Mesh;
@@ -48,13 +65,19 @@ interface Piece {
   w: THREE.Vector3;
 }
 
-const SWING = 0.125;
-const RUN = 2.75;
+const SWING = 0.075; // seconds from click to bat meeting ball
+const RUN = 2.95; // seconds for a single
 const Z_NEAR = -1.0;
 const Z_FAR = -19.15;
+const EYE_BACK = 0.2; // head sits behind the front foot, so the contact point is in view
 const say = (a: string[]) => a[Math.floor(Math.random() * a.length)];
 const clamp = (x: number, a: number, b: number) => Math.max(a, Math.min(b, x));
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
+
+const blobGeo = new THREE.PlaneGeometry(1.3, 1.3).rotateX(-Math.PI / 2);
+const blobMat = new THREE.MeshBasicMaterial({ map: discTexture("rgba(0,0,0,0.5)"), transparent: true, depthWrite: false });
+const markGeo = new THREE.CircleGeometry(0.021, 14).rotateY(Math.PI);
+const markMat = new THREE.MeshBasicMaterial({ color: "#9c1f1f", transparent: true, opacity: 0.55, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 });
 
 export const uniforms = { uTime: { value: 0 }, uExcite: { value: 0 } };
 
@@ -63,22 +86,28 @@ class Engine {
   phase: Phase = "menu";
   t = 0;
 
-  // Aim & camera state
+  // Aim & camera state (First-Person Helmet Cam only, zero auto-dip!)
   lookX = 0; // 360-deg aim angle in rad (-2.85..+2.85, 0 = straight down pitch, + = right in world)
-  lookY = -0.06;
-  camZoom = 1.0;
+  lookY = -0.04;
   private lastLook = -9;
   private lastWheelSwing = -9;
-  private camPos = V(0.3, 2.1, 2.7);
-  private camTarget = V(0, 1.0, -16);
+  private aiming = true; // mouse steers the shot (true) or just the head (false)
+  private camYaw = 0;
+  private dip = 0;
   private shake = 0;
+
+  // Dynamic captaincy & tactical field state
+  private fieldPlanId: FieldPlanId = "pp_attack";
+  private fieldInitialized = false;
+  private recentShots: { deg: number; runs: number }[] = [];
+  private lastBoundary = 0;
 
   // Actors
   private men: Agent[] = [];
-  private striker: Humanoid | null = null;
-  private strikerKey = "";
   private non: Humanoid | null = null;
   private nonIdx = -1;
+  private strikerModel: Humanoid | null = null;
+  private strikerIdx = -1;
   private ump: Humanoid | null = null;
   private umpSig = "";
   private hero: Humanoid | null = null;
@@ -92,6 +121,7 @@ class Engine {
   private trailPts: THREE.Vector3[] = [];
   private ring: THREE.Mesh;
   private marker: THREE.Mesh;
+  private timingRing: THREE.Mesh;
   private aimGuide: THREE.Group;
   private aimArrowMat: THREE.MeshBasicMaterial;
   private stumps: Piece[][] = [];
@@ -101,10 +131,15 @@ class Engine {
   private view = new THREE.Group();
   private batHold = new THREE.Group();
   private batModel: THREE.Group | null = null;
+  private gloveRig: GloveRig | null = null;
+  private fpArms = new FirstPersonArms();
+  private marks: THREE.Mesh[] = []; // cherries left on the blade
+  private swoosh!: THREE.Mesh;
+  private swooshPts: { a: THREE.Vector3; b: THREE.Vector3 }[] = [];
+  private kick = { t: 9, u: 0, k: 0 }; // recoil through the handle after impact
   private batKey = "";
-  private arms: THREE.Mesh[] = [];
-  private armMats: THREE.MeshStandardMaterial[] = [];
   private legs = new THREE.Group();
+  private pendingSwing: { intent: ShotIntent; power: number; at: number } | null = null;
 
   // FX & scoreboard
   private fx: THREE.Points;
@@ -137,6 +172,7 @@ class Engine {
     done: boolean;
     at: Vec;
     anim: ShotAnim;
+    aim: number;
   } | null = null;
   private free = 0;
   private padAt = 0;
@@ -147,8 +183,11 @@ class Engine {
   private lt = 0;
   private slow = 0;
   private chaser: Agent | null = null;
-  private meet = 0;
-  private slack = 0;
+  private plan: Intercept | null = null;
+  private replan = 0;
+  private lastI = 0;
+  private grounded = false; // ball has touched the ground or a fielder: no catch
+  private handFix = { x: 0, y: 0, z: 0 }; // joins the bowler's hand to the delivery path
   private hit: HitResult | null = null;
   private holder: Agent | null = null;
   private throwing: { from: Vec; to: Vec; t: number; T: number; end: 0 | 1 } | null = null;
@@ -165,27 +204,42 @@ class Engine {
   private landed: Vec | null = null;
   radar: HTMLCanvasElement | null = null;
   private aimText = "";
+  private ownFeet = false; // player moved his own feet this ball
   private footText: "Front foot" | "Back foot" | "Balanced" = "Balanced";
   private deadAt = 0;
+  private duck = 0;
+  private duckingHud = false;
+
+  // Interactive Bowling Mode state (bowl_nets)
+  private bowlStyle: "fast" | "off" | "leg" = "fast";
+  private bowlVariation = BOWL_VARIATIONS.fast[0];
+  private bowlPhase: "aim" | "meter" | "flight" = "aim";
+  private bowlAimX = 0.14;
+  private bowlAimZ = -5.6;
+  private bowlMeter = 0;
+  private bowlMeterDir = 1;
+  private aiBatPlan: { tTrigger: number; intent: ShotIntent; aim: number; power: number; decided: boolean; played: boolean } = {
+    tTrigger: 0, intent: "ground", aim: 0, power: 0.9, decided: false, played: false,
+  };
 
   constructor() {
-    // High-detail stitched leather cricket ball
+    // True real-world cricket ball size (radius = R_BALL = 0.036 m, 7.2 cm diameter)
     const bTex = ballTexture(true);
     this.ball = new THREE.Mesh(
-      new THREE.SphereGeometry(0.048, 24, 18),
+      new THREE.SphereGeometry(R_BALL, 24, 18),
       new THREE.MeshStandardMaterial({
         map: bTex,
-        roughness: 0.3,
-        metalness: 0.05,
+        roughness: 0.32,
+        metalness: 0.04,
         emissive: "#ffffff",
-        emissiveIntensity: 0.18,
+        emissiveIntensity: 0.14,
       }),
     );
     this.ball.castShadow = true;
 
     this.ballShadow = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.32, 0.32).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ map: discTexture("rgba(0,0,0,0.72)"), transparent: true, depthWrite: false }),
+      new THREE.PlaneGeometry(0.11, 0.11).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ map: discTexture("rgba(0,0,0,0.68)"), transparent: true, depthWrite: false }),
     );
 
     const tg = new THREE.BufferGeometry();
@@ -208,11 +262,26 @@ class Engine {
     this.ring.userData.inner = inner;
 
     this.marker = new THREE.Mesh(
-      new THREE.RingGeometry(0.1, 0.18, 32).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ color: "#e63946", transparent: true, opacity: 0.9, depthWrite: false }),
+      new THREE.RingGeometry(0.11, 0.21, 36).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: "#f2b632", transparent: true, opacity: 0.92, depthWrite: false }),
     );
+    const markerDot = new THREE.Mesh(
+      new THREE.CircleGeometry(0.055, 24).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: "#ffffff", transparent: true, opacity: 0.85, depthWrite: false }),
+    );
+    markerDot.position.y = 0.002;
+    this.marker.add(markerDot);
     this.marker.position.y = 0.032;
     this.marker.renderOrder = 3;
+
+    // Converging outer timing pulse ring on the pitch bounce spot
+    this.timingRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.24, 0.285, 40).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: "#ffffff", transparent: true, opacity: 0.55, depthWrite: false }),
+    );
+    this.timingRing.position.y = 0.034;
+    this.timingRing.renderOrder = 4;
+    this.timingRing.visible = false;
 
     // 3D Ground Shot Aim Pointer (rotates smoothly 360 deg around crease!)
     this.aimGuide = new THREE.Group();
@@ -222,6 +291,9 @@ class Engine {
       opacity: 0.72,
       depthWrite: false,
       side: THREE.DoubleSide,
+      polygonOffset: true, // the pitch itself is offset towards the camera
+      polygonOffsetFactor: -8,
+      polygonOffsetUnits: -8,
     });
     const aimShape = new THREE.Shape();
     aimShape.moveTo(-0.07, 0.95);
@@ -262,17 +334,18 @@ class Engine {
       this.stumps.push(set);
     }
 
-    // First-person arms & pads viewModel
-    const ag = new THREE.CylinderGeometry(0.036, 0.048, 1, 12);
-    ag.translate(0, -0.5, 0);
-    for (let i = 0; i < 4; i++) {
-      const mat = new THREE.MeshStandardMaterial({ color: "#a06a45", roughness: 0.78 });
-      const m = new THREE.Mesh(ag, mat);
-      this.arms.push(m);
-      this.armMats.push(mat);
-      this.view.add(m);
-    }
+    // First-person 2-bone IK anatomical arms & bat viewModel
+    this.view.add(this.fpArms.group);
     this.view.add(this.batHold);
+    const swg = new THREE.BufferGeometry();
+    swg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(14 * 2 * 3), 3));
+    swg.setAttribute("color", new THREE.BufferAttribute(new Float32Array(14 * 2 * 4), 4));
+    const ix: number[] = [];
+    for (let i = 0; i < 13; i++) ix.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2);
+    swg.setIndex(ix);
+    this.swoosh = new THREE.Mesh(swg, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide }));
+    this.swoosh.frustumCulled = false;
+    this.view.add(this.swoosh);
 
     const pad = new THREE.MeshStandardMaterial({ color: "#f5f3ea", roughness: 0.68 });
     const shoe = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.5 });
@@ -305,7 +378,7 @@ class Engine {
     );
     this.fx.frustumCulled = false;
 
-    this.root.add(this.ball, this.ballShadow, this.trail, this.ring, inner, this.marker, this.aimGuide, this.view, this.legs, this.fx);
+    this.root.add(this.ball, this.ballShadow, this.trail, this.ring, inner, this.marker, this.timingRing, this.aimGuide, this.view, this.legs, this.fx);
     this.board.width = 768;
     this.board.height = 320;
     this.boardTex = new THREE.CanvasTexture(this.board);
@@ -328,17 +401,59 @@ class Engine {
   private showPlay(on: boolean) {
     for (const o of [this.ball, this.ballShadow, this.trail, this.view, this.legs, this.aimGuide]) o.visible = on;
     if (!on) {
-      this.ring.visible = this.marker.visible = false;
+      this.ring.visible = this.marker.visible = this.timingRing.visible = false;
       (this.ring.userData.inner as THREE.Mesh).visible = false;
-      if (this.striker) this.striker.root.visible = false;
+      if (this.strikerModel) this.strikerModel.root.visible = false;
     }
   }
   private get g() { return useGame.getState(); }
   private get m(): Match { return this.g.match!; }
+  private get isBowlingMode() { return this.g.match?.cfg.kind === "bowl_nets"; }
   private get venue(): Venue { return venueById(this.m.cfg.venue); }
-  private get diff() { return DIFFS[this.g.settings.difficulty]; }
-  private get ts() { return this.diff.ts * (this.g.hud.zone > 0 ? 0.82 : 1); }
-  private get isThird() { return (this.g.settings.camMode ?? "third") === "third"; }
+  private get diff() { return REALISM; }
+  private get ts() { return this.isBowlingMode ? 0.92 : this.g.settings.pace * (this.g.hud.zone > 0 ? 0.88 : 1); }
+
+  toggleCam() {
+    if (this.isBowlingMode) return;
+    const next = this.g.settings.camMode === "first" ? "broadcast" : "first";
+    this.g.setSettings({ camMode: next });
+    this.call(next === "broadcast" ? "Broadcast cam" : "Helmet cam", "Press V to switch", "info");
+  }
+
+  toggleScorecard(open?: boolean) {
+    const next = open ?? !this.g.hud.scorecard;
+    if (next !== this.g.hud.scorecard) this.g.setHud({ scorecard: next });
+  }
+
+  setBowlStyle(style: "fast" | "off" | "leg") {
+    this.bowlStyle = style;
+    this.bowlVariation = BOWL_VARIATIONS[style][0];
+    this.syncBowlHud();
+  }
+
+  setBowlVariation(variation: string) {
+    if (BOWL_VARIATIONS[this.bowlStyle].includes(variation)) {
+      this.bowlVariation = variation;
+      this.syncBowlHud();
+    }
+  }
+
+  private syncBowlHud() {
+    if (!this.isBowlingMode) {
+      if (this.g.hud.bowlHud) this.g.setHud({ bowlHud: null });
+      return;
+    }
+    this.g.setHud({
+      bowlHud: {
+        style: this.bowlStyle,
+        variation: this.bowlVariation,
+        variations: BOWL_VARIATIONS[this.bowlStyle],
+        phase: this.bowlPhase,
+        meter: this.bowlMeter,
+        lengthLabel: pitchLengthLabel(this.bowlAimZ),
+      },
+    });
+  }
 
   private toMenu() {
     this.phase = "menu";
@@ -347,7 +462,7 @@ class Engine {
     this.clearTube();
     this.men.forEach((a) => (a.h.root.visible = false));
     if (this.non) this.non.root.visible = false;
-    if (this.striker) this.striker.root.visible = false;
+    if (this.strikerModel) this.strikerModel.root.visible = false;
     if (this.ump) this.ump.root.visible = false;
     this.resetStumps();
     this.excite = 0;
@@ -356,162 +471,186 @@ class Engine {
 
   private start() {
     const m = this.m;
-    const o = teamById(m.cfg.opp), u = teamById(m.cfg.user);
+    const bowlMode = m.cfg.kind === "bowl_nets";
+    const fieldTeam = teamById(bowlMode ? m.cfg.user : m.cfg.opp);
+    const batTeam = teamById(bowlMode ? m.cfg.opp : m.cfg.user);
     this.men.forEach((a) => a.h.dispose());
-    const strip = awayKit(o.kit, u.kit);
-    this.opp = o.id;
-    this.men = o.players.map((p, i) => {
+    const strip = bowlMode ? fieldTeam.kit : awayKit(fieldTeam.kit, batTeam.kit);
+    this.opp = fieldTeam.id;
+    this.men = fieldTeam.players.map((p, i) => {
       const role = p.keeper ? "keeper" : "field";
-      const h = new Humanoid({ kit: strip, player: p, short: o.short, role });
+      const h = new Humanoid({ kit: strip, player: p, short: fieldTeam.short, role });
       this.root.add(h.root);
-      return { h, idx: i, name: p.name, role, spot: "", x: 0, z: 0, tx: 0, tz: 0, moving: false, d: 0, react: 0.35, busy: 0 } as Agent;
+      const blob = new THREE.Mesh(blobGeo, blobMat);
+      blob.position.y = 0.025;
+      h.root.add(blob);
+      return { h, idx: i, name: p.name, role, spot: "", x: 0, z: 0, tx: 0, tz: 0, moving: false, d: 0, react: 0.35, busy: 0, hx: 0, hz: 0, v: 0, cool: 0, dive: 0, diveSide: 1, close: false } as Agent;
     });
 
-    this.ump ??= new Humanoid({ kit: o.kit, player: { ...o.players[0], num: 3 }, short: "", role: "umpire" });
+    this.ump ??= new Humanoid({ kit: fieldTeam.kit, player: { ...fieldTeam.players[0], num: 3 }, short: "", role: "umpire" });
     this.ump.root.visible = true;
     this.root.add(this.ump.root);
     this.ump.at(-0.35, -23.2).face(0, 0);
 
     this.nonIdx = -1;
-    this.strikerKey = "";
+    this.strikerIdx = -1;
+    this.fieldInitialized = false;
+    this.recentShots = [];
+    this.lastBoundary = 0;
 
     const spec = batById(this.g.bat);
-    if (this.batKey !== spec.id + u.id) {
-      this.batKey = spec.id + u.id;
+    if (this.batKey !== spec.id + batTeam.id) {
+      this.batKey = spec.id + batTeam.id;
       this.batHold.clear();
       this.batModel = makeBat(spec);
-      this.batHold.add(this.batModel, this.gloves(u.kit.trim, u.kit.base));
+      this.gloveRig = buildBattingGloves(batTeam.kit.trim, batTeam.kit.base);
+      this.batHold.add(this.batModel, this.gloveRig.group);
     }
-    const sleeve = u.kit.pattern === "halves" || u.kit.pattern === "shoulders" ? u.kit.alt : u.kit.base;
-    this.armMats[2].color.set(sleeve);
-    this.armMats[3].color.set(sleeve);
+    this.marks.forEach((k) => k.removeFromParent());
+    this.marks = [];
+    const sleeve = batTeam.kit.pattern === "halves" || batTeam.kit.pattern === "shoulders" ? batTeam.kit.alt : batTeam.kit.base;
+    this.fpArms.setKit(sleeve, batTeam.kit.trim);
 
     this.showPlay(true);
     this.queue = [];
     this.excite = 0.3;
-    this.camZoom = 1.0;
     audio.unlock();
     audio.drum();
     this.lookX = 0;
-    this.lookY = -0.06;
+    this.lookY = -0.04;
     this.g.setHud({
       newBat: null,
-      line: m.target
-        ? `${m.target - m.score} needed from ${m.cfg.overs * 6 - m.balls}`
-        : m.cfg.kind === "nets"
-          ? "Nets. Aim with mouse, Left-Click ground, Right-Click loft, E defend."
-          : "Set them a total.",
+      scorecard: false,
+      line: bowlMode
+        ? "Bowling nets. Move mouse to aim pitch spot, click to start meter, click in green to bowl."
+        : m.target
+          ? `${m.target - m.score} needed from ${m.cfg.overs * 6 - m.balls}`
+          : m.cfg.kind === "nets"
+            ? "Nets. Watch the pitch marker, press V to toggle camera, Tab for scorecard."
+            : "Set them a total.",
     });
     this.newBall(1.1);
   }
 
-  private gloves(trim: string, base: string) {
-    const g = new THREE.Group();
-    const white = new THREE.MeshStandardMaterial({ color: "#f6f4ec", roughness: 0.72 });
-    const tr = new THREE.MeshStandardMaterial({ color: trim, roughness: 0.65 });
-    const bs = new THREE.MeshStandardMaterial({ color: base, roughness: 0.68 });
-    for (const [y, s] of [[0.065, 1], [-0.045, 0.96]]) {
-      const h = new THREE.Group();
-      h.position.y = y;
-      h.scale.setScalar(s);
-      const palm = new THREE.Mesh(new THREE.CapsuleGeometry(0.036, 0.045, 5, 12).rotateX(Math.PI / 2), white);
-      palm.position.set(0.034, 0, 0.012);
-      h.add(palm);
-      for (let i = 0; i < 4; i++) {
-        const f = new THREE.Mesh(new THREE.CapsuleGeometry(0.0135, 0.036, 4, 8).rotateX(Math.PI / 2), i % 2 ? white : tr);
-        f.position.set(0.012, 0.036 - i * 0.025, -0.034);
-        f.rotation.y = 0.7;
-        h.add(f);
-        const f2 = new THREE.Mesh(new THREE.CapsuleGeometry(0.0135, 0.03, 4, 8).rotateX(Math.PI / 2), i % 2 ? tr : white);
-        f2.position.set(-0.026, 0.036 - i * 0.025, -0.006);
-        h.add(f2);
-      }
-      const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.043, 0.047, 0.05, 14), bs);
-      cuff.position.set(0.075, -0.01, 0.055);
-      cuff.rotation.set(0.7, 0, -1.1);
-      h.add(cuff);
-      g.add(h);
-    }
-    return g;
-  }
-
   private newBall(wait = 1) {
     const m = this.m;
+    const bowlMode = this.isBowlingMode;
     this.clearTube();
-    const u = teamById(m.cfg.user);
+    const batTeam = teamById(bowlMode ? m.cfg.opp : m.cfg.user);
+    const batKit = bowlMode ? awayKit(batTeam.kit, teamById(m.cfg.user).kit) : batTeam.kit;
     const s = m.bat[m.striker];
     this.hs = s.lefty ? -1 : 1;
-
-    // Ensure full-body Striker model matches current batter + equipped bat
-    const sKey = `${u.id}:${s.idx}:${this.g.bat}`;
-    if (this.strikerKey !== sKey) {
-      this.striker?.dispose();
-      this.strikerKey = sKey;
-      this.striker = new Humanoid({
-        kit: u.kit,
-        player: u.players[s.idx],
-        short: u.short,
-        role: "batter",
-        bat: batById(this.g.bat),
-      });
-      this.root.add(this.striker.root);
-    }
 
     if (this.nonIdx !== m.bat[m.non].idx) {
       this.non?.dispose();
       this.nonIdx = m.bat[m.non].idx;
-      this.non = new Humanoid({ kit: u.kit, player: u.players[this.nonIdx], short: u.short, role: "batter", bat: batById(this.g.bat) });
+      this.non = new Humanoid({ kit: batKit, player: batTeam.players[this.nonIdx], short: batTeam.short, role: "batter", bat: batById(this.g.bat) });
       this.root.add(this.non.root);
     }
+    if (this.strikerIdx !== s.idx) {
+      this.strikerModel?.dispose();
+      this.strikerIdx = s.idx;
+      this.strikerModel = new Humanoid({ kit: batKit, player: batTeam.players[s.idx], short: batTeam.short, role: "batter", bat: batById(this.g.bat) });
+      this.root.add(this.strikerModel.root);
+    }
 
-    const skin = u.players[s.idx].skin;
-    this.armMats[0].color.set(skin);
-    this.armMats[1].color.set(skin);
+    const skin = batTeam.players[s.idx].skin;
+    this.fpArms.setSkin(skin);
 
     const b = m.bowl[m.bowler];
-    const spin = b.type === "off" || b.type === "leg";
+    const spin = bowlMode ? this.bowlStyle !== "fast" : b.type === "off" || b.type === "leg";
     const ov = Math.floor(m.balls / 6), left = m.cfg.overs - ov;
     const phase = ov < Math.max(1, Math.round(m.cfg.overs * 0.3)) ? "pp" : left <= Math.max(1, m.cfg.overs * 0.2) ? "death" : "mid";
-    const field = FIELDS[phase === "death" ? "death" : phase === "pp" ? "pp" : spin ? "spin" : "mid"];
+
+    // Dynamic tactical captaincy: choose field plan based on match phase, bowler & batter's scoring zones!
+    const plan = chooseFieldPlan({
+      phase,
+      spin,
+      recentShots: this.recentShots,
+      lastBoundary: this.lastBoundary,
+      ballsInOver: m.balls % 6,
+      wkts: m.wkts,
+    });
+    const changedField = this.fieldInitialized && plan.id !== this.fieldPlanId;
+    this.fieldPlanId = plan.id;
+
+    // Plan delivery before placing the bowler so run-up side matches release point seamlessly
+    this.d = bowlMode
+      ? planUserDelivery({
+          type: this.bowlStyle,
+          variation: this.bowlVariation,
+          targetX: this.bowlAimX,
+          targetZ: this.bowlAimZ,
+          accuracy: 0.85,
+          overstep: false,
+          venue: this.venue,
+          hs: this.hs,
+        })
+      : planDelivery(b.type, b.skill, this.venue, phase, this.hs, plan.id);
+    if (m.cfg.kind === "nets") this.d.wide = false;
+    const bowlStartX = this.d.p0.x + 0.34;
+
     let k = 0;
     const R = this.venue.radius;
+    const kType = bowlMode ? this.bowlStyle : b.type;
     for (const a of this.men) {
       a.h.root.visible = true;
-      a.moving = false;
-      a.busy = 0;
-      a.d = Math.random() * 6;
+      a.busy = a.cool = a.dive = a.v = 0;
+      a.close = false;
+      a.h.root.userData.missed = a.h.root.userData.appeal = false;
       if (a.idx === b.idx) {
         a.role = "bowler";
         a.spot = "Bowler";
-        a.x = 0.9;
+        a.x = bowlStartX;
         a.z = spin ? -25.2 : -36.5;
-        a.react = 0.55;
+        a.hx = a.tx = a.x;
+        a.hz = a.tz = a.z;
+        a.moving = false;
+        a.react = 0.45;
       } else if (a.role === "keeper" || a.idx === 4) {
         a.role = "keeper";
         a.spot = "Keeper";
         a.x = 0.24 * this.hs;
-        a.z = spin ? 1.55 : 11.2;
-        a.react = spin ? 0.3 : 0.16;
+        a.z = keeperDepth(kType);
+        a.hx = a.tx = a.x;
+        a.hz = a.tz = a.z;
+        a.moving = false;
+        a.react = 0.2;
       } else {
         a.role = "field";
-        const f = field[k++];
-        const p = spotToWorld(f, this.hs, R);
+        const f = plan.spots[k++];
+        const p = spotToWorld(f, this.hs, R, keeperDepth(kType));
         a.spot = f[0];
-        a.x = p.x + Math.random() * 2 - 1;
-        a.z = p.z + Math.random() * 2 - 1;
-        a.react = f[0] === "Slip" ? 0.18 : 0.42 / this.diff.field;
+        a.close = Math.abs(f[2]) < 20;
+        a.react = a.close ? 0.2 : 0.3;
+        const jit = a.close ? 0.2 : 1.4;
+        a.hx = p.x + (Math.random() - 0.5) * jit;
+        a.hz = p.z + (Math.random() - 0.5) * jit;
+        const far = Math.hypot(a.hx - a.x, a.hz - a.z);
+        if (!this.fieldInitialized) { a.x = a.hx; a.z = a.hz; }
+        else if (far > 9) { a.x = a.hx + ((a.x - a.hx) * 9) / far; a.z = a.hz + ((a.z - a.hz) * 9) / far; }
+        a.tx = a.hx;
+        a.tz = a.hz;
+        a.moving = true;
       }
-      a.tx = a.x;
-      a.tz = a.z;
       a.h.at(a.x, a.z).face(0, -1);
     }
+    this.fieldInitialized = true;
+    this.aiming = !bowlMode;
+    this.grounded = false;
+    this.plan = null;
+    this.handFix = { x: 0, y: 0, z: 0 };
+    this.swooshPts = [];
+    this.pendingSwing = null;
+    this.duck = 0;
+    this.bowlPhase = "aim";
+    this.bowlMeter = 0;
+    this.bowlMeterDir = 1;
+    this.aiBatPlan = { tTrigger: 0, intent: "ground", aim: 0, power: 0.9, decided: false, played: false };
 
-    this.d = planDelivery(b.type, b.skill, this.venue, phase, this.hs, this.g.settings.difficulty);
-    if (m.cfg.kind === "nets") this.d.wide = false;
-
-    this.runLen = spin ? 1.65 : 2.4;
+    this.runLen = spin ? 1.55 : 2.15;
     this.phase = "pre";
-    this.runT = -wait;
+    this.runT = -(changedField ? Math.max(wait, 1.45) : wait);
     this.ft = 0;
     this.bowlK = 0;
     this.lastStride = 0;
@@ -536,13 +675,27 @@ class Engine {
     this.lbw = null;
     this.px = 0;
     this.adv = 0;
+    this.ownFeet = false;
     this.umpSig = "";
     this.trailPts = [];
     this.resetStumps();
     this.lastLook = -9;
-    this.lookX = clamp(this.lookX * 0.35, -1.2, 1.2);
-    this.lookY = -0.06;
-    this.g.setHud({ phase: "pre", call: null, timing: null, speed: null, drs: null, review: 0, running: 0, foot: "Balanced" });
+    this.lookX = 0;
+    this.lookY = -0.04;
+    this.g.setHud({
+      phase: "pre",
+      call: null,
+      timing: null,
+      speed: null,
+      drs: null,
+      review: 0,
+      running: 0,
+      ducking: false,
+      foot: "Balanced",
+      fieldPlan: plan.label,
+      ...(changedField && !bowlMode ? { line: `Field change: ${plan.label}. ${plan.note}` } : {}),
+    });
+    this.syncBowlHud();
   }
 
   private after(t: number, f: () => void) {
@@ -550,33 +703,117 @@ class Engine {
   }
 
   // ------------------------------------------------------------------ input
-  /** Pointer-locked mouse movement smoothly steers 360-deg shot aim without whipping camera off the pitch */
+  /** Direct 1:1 first-person camera look: wherever you look is exactly where the ball goes! */
   look(dx: number, dy: number) {
     if (this.phase === "menu" || this.phase === "drs") return;
-    const k = 0.0028 * this.g.settings.sens;
-    this.lookX = clamp(this.lookX + dx * k, -2.85, 2.85);
-    this.lookY = clamp(this.lookY - dy * k * 0.65, -0.75, 0.75);
+    if (this.isBowlingMode) {
+      if (this.phase === "pre" && this.bowlPhase === "aim") {
+        // From bowler's end looking +Z, right mouse moves -X in world, up mouse moves closer to striker (+Z)
+        this.bowlAimX = clamp(this.bowlAimX - dx * 0.0028 * this.g.settings.sens, -0.72, 0.72);
+        this.bowlAimZ = clamp(this.bowlAimZ - dy * 0.018 * this.g.settings.sens, -11.2, -1.0);
+        this.syncBowlHud();
+      }
+      return;
+    }
+    const k = 0.0022 * this.g.settings.sens;
+    this.lookX = clamp(this.lookX + dx * k, -2.95, 2.95);
+    this.lookY = clamp(this.lookY - dy * k, -0.65, 0.75);
+    if (this.aiming && this.softAim) this.lookY = clamp(this.lookY, -0.3, 0.3);
     if (Math.abs(dx) + Math.abs(dy) > 1) this.lastLook = this.t;
   }
+  private get softAim() { return this.g.settings.softAim; }
+  /** The shot is played: hand the mouse back to the head without the view jumping. */
+  private aimToLook() {
+    if (!this.aiming) return;
+    this.aiming = false;
+    this.lookX = this.camYaw;
+  }
 
-  /** Non-pointer-lock fallback: screen X maps smoothly to 360-deg shot aim */
+  /** Non-pointer-lock fallback: smooth 1:1 horizontal camera look */
   aimPointer(nx: number, ny: number) {
     if (this.phase === "menu" || this.phase === "drs") return;
-    this.lookX = clamp(nx * 2.55, -2.85, 2.85);
-    this.lookY = clamp(-ny * 0.45, -0.6, 0.5);
+    if (this.isBowlingMode) {
+      if (this.phase === "pre" && this.bowlPhase === "aim") {
+        this.bowlAimX = clamp(-nx * 0.72, -0.72, 0.72);
+        this.bowlAimZ = clamp(-6.1 - ny * 4.8, -11.2, -1.0);
+        this.syncBowlHud();
+      }
+      return;
+    }
+    this.lookX = clamp(this.aiming ? nx * 2.7 : nx * 1.9, -2.95, 2.95);
+    this.lookY = clamp(-ny * 0.45, -0.55, 0.55);
     this.lastLook = this.t;
+  }
+
+  private launchUserBowl() {
+    if (!this.isBowlingMode || this.phase !== "pre") return;
+    if (this.bowlPhase === "aim") {
+      this.bowlPhase = "meter";
+      this.bowlMeter = 0.05;
+      this.bowlMeterDir = 1;
+      audio.click();
+      this.syncBowlHud();
+      return;
+    }
+    if (this.bowlPhase === "meter") {
+      const m = this.bowlMeter;
+      const overstep = m > 0.91;
+      // Green sweet spot centered at 0.72
+      const distFromSweet = Math.abs(m - 0.72);
+      const accuracy = clamp(1 - distFromSweet / 0.45, 0.15, 1);
+      this.d = planUserDelivery({
+        type: this.bowlStyle,
+        variation: this.bowlVariation,
+        targetX: this.bowlAimX,
+        targetZ: this.bowlAimZ,
+        accuracy,
+        overstep,
+        venue: this.venue,
+        hs: this.hs,
+      });
+      const bowler = this.men.find((a) => a.role === "bowler");
+      if (bowler) {
+        bowler.x = this.d.p0.x + 0.34;
+        bowler.z = this.d.spin ? -25.2 : -36.5;
+      }
+      this.runLen = this.d.spin ? 1.55 : 2.15;
+      this.bowlPhase = "flight";
+      this.phase = "runup";
+      this.runT = 0;
+      this.g.setHud({
+        phase: "runup",
+        call: null,
+        line: overstep ? "Overstepped! Front-foot no ball!" : accuracy > 0.8 ? "Right on the money! Running in..." : "Bowl released.",
+      });
+      this.syncBowlHud();
+      audio.anticipation(1);
+    }
   }
 
   /** Trigger a crisp cricket stroke with proper shot intent (ground / loft / defense) */
   private triggerSwing(intent: ShotIntent, power: number) {
-    if (this.phase !== "flight" || this.swing || !this.d) return;
+    if (this.swing || !this.d) return;
+    if (this.phase === "runup") {
+      if (this.runLen - this.runT <= 0.15) {
+        this.pendingSwing = { intent, power, at: this.t };
+      }
+      return;
+    }
+    if (this.phase !== "flight" && this.phase !== "past") return;
     const d = this.d;
     const zH = this.zHit;
-    const rem = (timeAtZ(d, zH) - this.ft) / this.ts;
-    const last = (timeAtZ(d, zH + 1.15) - this.ft) / this.ts;
-    const at = deliveryPos(d, timeAtZ(d, zH));
-
-    // Pre-select animation based on current aim & ball height so the swing immediately looks authentic
+    const tHit = timeAtZ(d, zH);
+    const rem = (tHit - this.ft) / this.ts;
+    const beforeStumps = (timeAtZ(d, -0.06) - this.ft) / this.ts;
+    const err = SWING - rem;
+    // The bat meets the ball where the ball actually is along the crease zone.
+    let dur = SWING, at = deliveryPos(d, tHit);
+    if (Math.abs(err) < this.hitWindow * 1.45) {
+      const zC = clamp(zH + (err < 0 ? Math.max(-0.45, err * 4.5) : err * 8), -2.4, -0.14);
+      const tc = timeAtZ(d, zC);
+      dur = clamp((tc - this.ft) / this.ts, 0.035, Math.max(0.035, beforeStumps));
+      at = deliveryPos(d, Math.max(tc, this.ft));
+    }
     const aimDeg = (this.lookX * this.hs * 180) / Math.PI;
     let anim: ShotAnim = "drive_straight";
     if (intent === "defense") anim = "defense";
@@ -588,28 +825,47 @@ class Engine {
 
     this.swing = {
       age: 0,
-      err: SWING - rem,
-      dur: clamp(last, 0.04, SWING),
+      err,
+      dur,
       power,
       intent,
       done: false,
       at,
       anim,
+      aim: this.lookX,
     };
+    this.swooshPts = [];
     audio.whoosh(intent === "loft");
   }
 
-  /** Mouse clicks: Left = Ground Shot / Run / Skip, Right = Lofted Shot, Middle = Defense */
+  private get hitWindow() {
+    const m = this.m, bat = m.bat[m.striker], spec = batById(this.g.bat);
+    return this.diff.window * (0.88 + bat.bat / 440) * spec.sweet * (this.g.hud.zone > 0 ? 1.25 : 1);
+  }
+
+  /** Left = shot along the ground (Shift = soft hands), Right = go aerial, Middle = block. Once it is hit, Left = run. */
   mouseDown(button: number, shift: boolean) {
     if (this.g.paused) return;
     if (this.phase === "review") return;
     audio.unlock();
 
-    if (button === 0) {
-      if (this.phase === "flight" && !this.swing) {
-        this.triggerSwing(shift ? "defense" : "ground", shift ? 0.45 : 0.96);
-        return;
+    if (this.isBowlingMode) {
+      if (button === 0) {
+        if (this.phase === "pre") this.launchUserBowl();
+        else if (this.phase === "dead") {
+          const q = this.queue[0];
+          if (q && q.t > 0.05 && this.t - this.deadAt > 0.45) q.t = 0.05;
+        }
       }
+      return;
+    }
+
+    if (this.phase === "flight" || (this.phase === "runup" && this.runLen - this.runT <= 0.15)) {
+      if (button === 0) this.triggerSwing("ground", shift ? 0.42 : 1);
+      else this.triggerSwing(button === 2 ? "loft" : "defense", button === 2 ? 1 : 0.48);
+      return;
+    }
+    if (button === 0) {
       if (this.phase === "dead") {
         const q = this.queue[0];
         if (q && q.t > 0.05 && this.t - this.deadAt > 0.45) q.t = 0.05;
@@ -623,41 +879,30 @@ class Engine {
       return;
     }
 
-    if (button === 2) {
-      if (this.phase === "flight" && !this.swing) {
-        this.triggerSwing("loft", 1.0);
-        return;
-      }
+    if (button === 2 || button === 1) {
       if ((this.phase === "pre" || this.phase === "runup") && this.free <= 0) {
         this.free = 0.45;
-      }
-      return;
-    }
-
-    if (button === 1) {
-      if (this.phase === "flight" && !this.swing) {
-        this.triggerSwing("defense", 0.45);
       }
     }
   }
 
-  /** Fixed scroll wheel: cleanly normalized, full natural power on a single notch, or camera zoom outside flight */
+  /** Classic scroll wheel batting: Scroll Up = Lofted shot, Scroll Down = Grounded shot (single flick = full crisp shot, extra ticks boost power to 1.0) */
   wheel(dy: number, mode: number) {
-    if (!dy) return;
+    if (!dy || this.isBowlingMode) return;
     const norm = dy * (mode === 1 ? 33 : mode === 2 ? 400 : 1);
-    if (Math.abs(norm) < 4) return;
-    const scrollMode = this.g.settings.scrollMode ?? "swing";
+    if (Math.abs(norm) < 2) return;
 
-    // In zoom mode, or before the ball is released, scroll adjusts 3rd-person camera zoom smoothly
-    if (scrollMode === "zoom" || (this.phase !== "flight" && this.isThird)) {
-      this.camZoom = clamp(this.camZoom + Math.sign(norm) * 0.075, 0.76, 1.38);
+    // Accumulate extra scroll power smoothly while swing is in progress
+    if (this.swing && !this.swing.done) {
+      this.swing.power = clamp(this.swing.power + Math.min(0.12, Math.abs(norm) / 1400), 0.88, 1.0);
       return;
     }
 
-    if (this.phase === "flight" && !this.swing && this.t - this.lastWheelSwing > 0.18) {
+    if (this.phase === "flight" && !this.swing && this.t - this.lastWheelSwing > 0.14) {
       this.lastWheelSwing = this.t;
       const loft = this.g.settings.invertScroll ? norm > 0 : norm < 0;
-      this.triggerSwing(loft ? "loft" : "ground", loft ? 1.0 : 0.96);
+      const flickPower = clamp(0.88 + Math.min(0.12, Math.abs(norm) / 1200), 0.88, 1.0);
+      this.triggerSwing(loft ? "loft" : "ground", loft ? Math.max(0.94, flickPower) : flickPower);
     } else if ((this.phase === "pre" || this.phase === "runup") && this.free <= 0) {
       this.free = 0.45;
     }
@@ -668,13 +913,40 @@ class Engine {
     else this.keys.delete(code);
     if (!down) return;
 
-    if (code === "KeyC") {
-      const next = this.isThird ? "first" : "third";
-      this.g.setSettings({ camMode: next });
-      audio.click();
-      this.g.setHud({ line: next === "third" ? "Camera: Pro Behind-Batter (3rd Person)" : "Camera: Helmet Cam (1st Person)" });
+    if (code === "KeyV") {
+      this.toggleCam();
       return;
     }
+    if (code === "Tab") {
+      this.toggleScorecard();
+      return;
+    }
+    if (this.isBowlingMode) {
+      if (code === "KeyB" && this.phase === "pre" && this.bowlPhase === "aim") {
+        const order: ("fast" | "off" | "leg")[] = ["fast", "off", "leg"];
+        this.setBowlStyle(order[(order.indexOf(this.bowlStyle) + 1) % order.length]);
+        audio.click();
+        return;
+      }
+      if (code.startsWith("Digit") && this.phase === "pre" && this.bowlPhase === "aim") {
+        const idx = Number(code.slice(5)) - 1;
+        const vars = BOWL_VARIATIONS[this.bowlStyle];
+        if (idx >= 0 && idx < vars.length) {
+          this.setBowlVariation(vars[idx]);
+          audio.click();
+        }
+        return;
+      }
+      if (code === "Space") {
+        if (this.phase === "pre") this.launchUserBowl();
+        else if (this.phase === "dead") {
+          const q = this.queue[0];
+          if (q && q.t > 0.05 && this.t - this.deadAt > 0.45) q.t = 0.05;
+        }
+      }
+      return;
+    }
+
     if (code === "KeyE" || code === "KeyQ") {
       if (this.phase === "flight" && !this.swing) this.triggerSwing("defense", 0.45);
       return;
@@ -709,7 +981,8 @@ class Engine {
   }
 
   private get zHit() {
-    return -2.2 - this.adv;
+    // Ideal contact: just in front of the popping crease and front pad, matching where the bat meets the ball visually
+    return -1.42 - this.adv;
   }
 
   // ------------------------------------------------------------------ calls
@@ -743,9 +1016,24 @@ class Engine {
   private commit(e: BallEvent, wait: number) {
     this.phase = "dead";
     this.deadAt = this.t;
+    this.lastBoundary = e.boundary ?? 0;
+    this.aimToLook();
+    if (!e.wicket) this.walkBack();
+    if (this.hit && e.runs > 0) {
+      this.recentShots.push({ deg: (this.hit.theta * 180) / Math.PI, runs: e.runs });
+      if (this.recentShots.length > 8) this.recentShots.shift();
+    } else if (e.wicket) {
+      this.recentShots = [];
+    }
     const outName = e.wicket ? this.m.bat[this.m.striker].name : "";
     const bowler = this.m.bowler;
-    const { overDone, m } = this.g.ball(e);
+    const ev: BallEvent = {
+      ...e,
+      pitch: this.d
+        ? { x: this.d.bounce.x, z: this.d.bounce.z, runs: e.runs, out: !!e.wicket, spin: this.d.spin, name: this.d.name }
+        : undefined,
+    };
+    const { overDone, m } = this.g.ball(ev);
     this.g.setHud({ phase: "dead", running: 0 });
     if (!e.wide) this.heat(e.wicket ? -100 : e.boundary ? 12 : e.runs ? 3 : -8);
     if (e.runs) {
@@ -762,10 +1050,12 @@ class Engine {
         }
       }
     }
-    if (e.wicket && m.cfg.kind !== "nets" && !m.done) {
+    if (e.wicket && m.cfg.kind !== "nets" && m.cfg.kind !== "bowl_nets" && !m.done) {
       const nb = m.bat[m.next - 1];
-      this.after(Math.min(wait - 0.6, 1.7), () => this.g.setHud({ newBat: `${nb.name} comes in for ${outName}` }));
-      wait += 1;
+      if (nb) {
+        this.after(Math.min(wait - 0.6, 1.7), () => this.g.setHud({ newBat: `${nb.name} comes in for ${outName}` }));
+        wait += 1;
+      }
     }
     if (m.freeHit && e.noball) wait += 0.6;
     this.after(wait, () => {
@@ -850,11 +1140,28 @@ class Engine {
 
     if (this.phase === "pre" || this.phase === "runup" || this.phase === "flight") this.shuffle(dt);
     if (this.phase === "pre") {
-      this.runT += dt;
-      if (this.runT >= 0) {
-        this.phase = "runup";
-        st.setHud({ phase: "runup", call: null });
-        audio.anticipation(1);
+      if (this.isBowlingMode) {
+        if (this.bowlPhase === "meter") {
+          this.bowlMeter += dt * 1.45 * this.bowlMeterDir;
+          if (this.bowlMeter >= 1) { this.bowlMeter = 1; this.bowlMeterDir = -1; }
+          if (this.bowlMeter <= 0) { this.bowlMeter = 0; this.bowlMeterDir = 1; }
+          this.syncBowlHud();
+        }
+      } else {
+        this.runT += dt;
+        if (this.runT >= 0) {
+          this.phase = "runup";
+          // Everyone in the ring and on the rope walks in with the bowler
+          for (const a of this.men) {
+            if (a.role !== "field" || a.close) continue;
+            const r = Math.hypot(a.hx, a.hz + 1);
+            a.tx = a.hx - (a.hx / r) * 2.6;
+            a.tz = a.hz - ((a.hz + 1) / r) * 2.6;
+            a.moving = true;
+          }
+          st.setHud({ phase: "runup", call: null });
+          audio.anticipation(1);
+        }
       }
     }
     if (this.phase === "runup") {
@@ -863,6 +1170,7 @@ class Engine {
     }
     if (this.phase === "flight" || this.phase === "past") this.flight(dt);
     if (this.phase === "live") this.live(dt);
+    else if (this.phase !== "drs" && this.phase !== "review" && this.phase !== "appeal") this.stepMen(dt);
     if (this.phase === "review") {
       const hud = this.g.hud, r = hud.review - dt;
       if (r <= 0) this.acceptOut();
@@ -871,10 +1179,12 @@ class Engine {
     }
     if (this.phase === "drs") this.stepDrs(dt);
     if (this.phase === "dead" && this.path && this.lifted) this.coast(dt);
-    if (this.swing) {
+    if (this.phase === "dead" && this.slow > 0) this.slow -= dt;
+    if (this.swing && this.slow <= 0) {
       this.swing.age += dt;
       this.contact();
     }
+    this.kick.t += dt;
     if (this.free > 0) this.free -= dt;
 
     this.animate(dt);
@@ -886,7 +1196,7 @@ class Engine {
 
     const deg = (this.lookX * this.hs * 180) / Math.PI;
     const lab = aimLabel(deg);
-    if (lab !== this.aimText) {
+    if (this.aiming && lab !== this.aimText) {
       this.aimText = lab;
       st.setHud({ aim: lab });
     }
@@ -898,7 +1208,25 @@ class Engine {
   }
 
   private shuffle(dt: number) {
-    const k = this.keys, h = this.hs;
+    if (this.swing) return; // committed
+    const k = this.keys, h = this.hs, d = this.d;
+    const wantDuck = !this.isBowlingMode && (k.has("ControlLeft") || k.has("ControlRight") || k.has("KeyX"));
+    this.duck += ((wantDuck ? 1 : 0) - this.duck) * Math.min(1, dt * 14);
+    const isDucking = this.duck > 0.35;
+    if (isDucking !== this.duckingHud) {
+      this.duckingHud = isDucking;
+      this.g.setHud({ ducking: isDucking });
+    }
+    const free = this.isBowlingMode || !["KeyA", "KeyD", "KeyW", "KeyS", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].some((c) => k.has(c));
+    if (free && d && this.phase === "flight" && (this.isBowlingMode || this.g.settings.footAssist) && this.ft > 0.1 && !this.ownFeet) {
+      const line = d.wide ? 0 : clamp(deliveryPos(d, timeAtZ(d, -1.5)).x * h - 0.08, -0.3, 0.34);
+      const len = d.full ? 0.32 : d.short ? -0.22 : 0.08, q = Math.min(1, dt * 5);
+      this.px += (line - this.px) * q;
+      this.adv += (len - this.adv) * q;
+      return;
+    }
+    if (this.isBowlingMode) return;
+    if (!free) this.ownFeet = true;
     const dx = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
     this.px = clamp(this.px + dx * h * dt * 1.85, -0.62, 0.62);
     const f = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
@@ -907,13 +1235,45 @@ class Engine {
 
   private release() {
     const d = this.d!;
+    const h = this.ballPos();
+    this.handFix = {
+      x: clamp(h.x - d.p0.x, -0.18, 0.18),
+      y: clamp(h.y - d.p0.y, -0.18, 0.18),
+      z: clamp(h.z - d.p0.z, -0.25, 0.25),
+    };
     this.phase = "flight";
     this.ft = 0;
     const move =
       d.movementKind !== "straight" && d.movementDeg >= 0.4
         ? `${d.movementDeg.toFixed(1)}° ${d.movementKind}`
         : undefined;
-    this.g.setHud({ phase: "flight", speed: { kph: Math.round(d.kph), name: d.name, move } });
+    this.g.setHud({
+      phase: "flight",
+      speed: { kph: Math.round(d.kph), name: d.name, move, length: pitchLengthLabel(d.bounce.z) },
+    });
+    if (this.isBowlingMode) {
+      // AI batter reads the delivery and picks a realistic shot with human error scaled by delivery difficulty
+      const tHit = timeAtZ(d, this.zHit);
+      const hardBall = (d.bounce.z > -2.3 ? 0.05 : 0) + (d.short ? 0.03 : 0) + d.movementDeg * 0.015;
+      const aiErr = (Math.random() - 0.5) * (0.24 + hardBall * 2);
+      const relX = d.xs * this.hs;
+      const aim = relX > 0.15 ? clamp(0.45 + Math.random() * 0.75, 0.2, 1.35) * this.hs : clamp(-0.2 - Math.random() * 0.9, -1.25, 0.35) * this.hs;
+      const intent: ShotIntent = d.bounce.z > -2.2 ? "defense" : Math.random() < 0.28 ? "loft" : Math.random() < 0.22 ? "defense" : "ground";
+      this.aiBatPlan = {
+        tTrigger: Math.max(0.08, tHit - SWING * this.ts + aiErr * this.ts),
+        intent,
+        aim,
+        power: 0.78 + Math.random() * 0.22,
+        decided: true,
+        played: false,
+      };
+    } else if (this.pendingSwing && this.t - this.pendingSwing.at <= 0.18) {
+      const ps = this.pendingSwing;
+      this.pendingSwing = null;
+      this.triggerSwing(ps.intent, ps.power);
+    } else {
+      this.pendingSwing = null;
+    }
   }
 
   private flight(dt: number) {
@@ -925,6 +1285,11 @@ class Engine {
       this.bounced = true;
       audio.bounce(d.kph, d.spin, this.venue.bounce);
       this.burst(d.bounce, d.spin ? 14 : 10, ["#d9c08e", "#bfa06a", "#e8d5a8"], d.spin ? 1.5 : 1.2, 5, 0.42);
+    }
+    if (this.isBowlingMode && this.aiBatPlan.decided && !this.aiBatPlan.played && !d.wide && this.ft >= this.aiBatPlan.tTrigger) {
+      this.aiBatPlan.played = true;
+      this.lookX = this.aiBatPlan.aim;
+      this.triggerSwing(this.aiBatPlan.intent, this.aiBatPlan.power);
     }
     const spinner = d.spin;
     // Pads (LBW check)
@@ -983,7 +1348,9 @@ class Engine {
       this.finishDot(
         this.swing
           ? say(["Beaten all ends up.", "Swing and a miss.", `${d.name}. Past the outside edge.`])
-          : say(["Left alone.", "Shoulders arms. Watches it through.", "No shot offered."]),
+          : this.duck > 0.35 && d.short
+            ? say(["Ducks neatly under the bouncer!", "Sways out of the line. Good leave.", "Drops the wrists and lets the short one sail over."])
+            : say(["Left alone.", "Shoulders arms. Watches it through.", "No shot offered."]),
       );
     } else if (p.z > 0.4) {
       this.phase = "past";
@@ -1006,16 +1373,15 @@ class Engine {
     if (s.done || s.age < s.dur) return;
     const d = this.d!;
     const g = this.g, m = this.m;
-    if (this.phase !== "flight") {
+    if (this.phase !== "flight" && this.phase !== "past") {
       s.done = true;
       return;
     }
     const bat = m.bat[m.striker], spec = batById(g.bat), zone = g.hud.zone > 0;
-    const window = this.diff.window * (0.84 + bat.bat / 440) * spec.sweet * (zone ? 1.25 : 1);
-    const early = s.err < -window;
-    if (!early && this.ft < timeAtZ(d, this.zHit - 0.45)) return;
+    const window = this.hitWindow;
     s.done = true;
-    const B = early ? s.at : deliveryPos(d, this.ft);
+    // Evaluate exact ball contact position (clamped before stumps so late reflex swings connect cleanly)
+    const B = deliveryPos(d, clamp(this.ft, 0, timeAtZ(d, -0.1)));
     s.at = B;
 
     const r = resolveHit({
@@ -1023,7 +1389,7 @@ class Engine {
       window,
       power: s.power,
       intent: s.intent,
-      aim: this.lookX * this.hs,
+      aim: s.aim * this.hs,
       rel: B.x * this.hs - this.px,
       y: B.y,
       kph: d.kph,
@@ -1031,6 +1397,8 @@ class Engine {
       full: d.full,
       adv: this.adv,
       batPower: spec.power * (0.91 + bat.bat / 880) * (zone ? 1.07 : 1),
+      movementDeg: d.movementDeg,
+      onStumps: Math.abs(d.xs) < 0.15 && d.ys < 0.74,
     });
 
     s.anim = r.anim;
@@ -1041,9 +1409,14 @@ class Engine {
         q: r.q,
         name: r.q === "miss" ? (Math.abs(s.err) < window ? "Out of reach" : s.err > 0 ? "Too late" : "Too early") : r.name,
         id: Math.random(),
+        u: r.u,
+        h: r.v,
+        exit: r.q === "miss" || r.inside ? 0 : Math.round(r.speed * 3.6),
       },
     });
     if (r.q === "miss") return;
+    this.aimToLook();
+    this.impact(r, s.intent);
 
     if (r.inside) {
       audio.bat(0.45, false, "edge");
@@ -1068,15 +1441,14 @@ class Engine {
     audio.bat(clean ? clamp(0.45 + r.speed / 62, 0.35, 1.15) : 0.45, clean, sndKind);
 
     if (r.q === "perfect" && s.intent !== "defense") {
-      this.slow = 0.14;
-      this.shake = 0.45;
+      this.shake = 0.6;
       this.burst(B, 24, zone ? ["#ffb12b", "#ff5a1f"] : ["#fff6d8", "#f2b632"], 3.6, 3, 0.48, 0.4);
       this.heat(zone ? 0 : 16);
       useGame.setState({ career: { ...g.career, perfects: g.career.perfects + 1 } });
     } else if (r.q === "good") {
-      this.shake = 0.18;
+      this.shake = 0.32;
       this.heat(zone ? 0 : 6);
-    }
+    } else this.shake = r.q === "edge" ? 0.5 : 0.4;
 
     const c = Math.cos(r.elev) * r.speed;
     this.launch(
@@ -1091,72 +1463,80 @@ class Engine {
     this.runs = 0;
   }
 
+  /** What the hands feel: a dead stop, the bat kicking in the grip, a cherry on the blade. */
+  private impact(r: HitResult, intent: ShotIntent) {
+    const hard = intent === "defense" ? 0.35 : clamp(r.speed / 38, 0.3, 1.1);
+    this.slow = r.q === "perfect" ? 0.065 : r.q === "edge" ? 0.02 : 0.04; // hit-stop, a few frames only
+    this.kick = { t: 0, u: r.u, k: hard };
+    if (this.batModel) {
+      const k = this.marks.length < 14 ? new THREE.Mesh(markGeo, markMat) : this.marks.shift()!;
+      k.position.set(clamp(r.u, -1, 1) * 0.046, -0.5 + r.v * 0.17, -0.0262);
+      this.batModel.add(k);
+      this.marks.push(k);
+    }
+    const ms = Math.round(20 + 45 * hard);
+    try {
+      navigator.vibrate?.(ms);
+      for (const pad of navigator.getGamepads?.() ?? []) {
+        void pad?.vibrationActuator?.playEffect("dual-rumble", { duration: ms * 3, strongMagnitude: Math.min(1, hard), weakMagnitude: r.q === "edge" ? 1 : 0.4 });
+      }
+    } catch { /* no haptics here */ }
+  }
+
   private launch(p: Vec, v: Vec, backspin = 0, sidespin = 0) {
     this.path = flightPath(p, v, this.venue.radius, backspin, sidespin);
     this.lifted = true;
-    const P = this.path;
+    this.lastI = 0;
+    this.assign(0);
+  }
+
+  /** The field reacts as a unit: one goes for the ball, two back up behind it, the keeper and bowler cover the stumps. */
+  private assign(from: number) {
+    const P = this.path!;
+    this.replan = 0.3;
     const stop = P.rope >= 0 ? P.rope : P.p.length - 1;
-    let best: Agent | null = null, bi = 1e9, second: Agent | null = null, si = 1e9;
-    for (const a of this.men) {
-      const spd = (a.role === "bowler" ? 5.4 : 6.6) * (0.9 + 0.1 * this.diff.field);
-      const reach = a.role === "keeper" || a.spot === "Slip" ? 1.25 : 1.05;
-      let at = -1, sl = 0;
-      for (let i = 6; i <= stop; i += 3) {
-        const q = P.p[i];
-        if (q.y > 2.35) continue;
-        const need = a.react + a.busy + Math.max(0, Math.hypot(q.x - a.x, q.z - a.z) - reach) / spd;
-        if (need <= i * STEP) {
-          at = i;
-          sl = i * STEP - need;
-          break;
-        }
-      }
-      if (at < 0 && P.rope < 0) {
-        const q = P.p[stop];
-        at = Math.ceil((a.react + a.busy + Math.max(0, Math.hypot(q.x - a.x, q.z - a.z) - reach) / spd) / STEP);
-      }
-      if (at >= 0 && at < bi) {
-        second = best;
-        si = bi;
-        best = a;
-        bi = at;
-        this.slack = sl;
-      } else if (at >= 0 && at < si) {
-        second = a;
-        si = at;
-      }
-    }
-    this.chaser = best;
-    this.meet = bi;
     const end = P.p[stop];
-    if (best) {
-      const q = P.p[Math.min(bi, P.p.length - 1)];
-      best.tx = q.x;
-      best.tz = q.z;
-      best.moving = true;
-      if (second && si < 1e9 && Math.hypot(second.x - q.x, second.z - q.z) < 40) {
-        second.tx = q.x + (second.x - q.x) * 0.25;
-        second.tz = q.z + (second.z - q.z) * 0.25;
-        second.moving = true;
-      }
-    } else {
-      const near = [...this.men]
-        .filter((a) => a.role === "field")
-        .sort((a, b) => Math.hypot(a.x - end.x, a.z - end.z) - Math.hypot(b.x - end.x, b.z - end.z))
-        .slice(0, 2);
-      near.forEach((a, i) => {
-        a.tx = end.x * (0.97 - i * 0.05);
-        a.tz = CENTRE_Z + (end.z - CENTRE_Z) * (0.97 - i * 0.05);
-        a.moving = true;
-      });
-    }
+    const opts = this.men
+      .map((a) => ({ a, I: intercept(P, { x: a.x, z: a.z, react: Math.max(0, a.react - this.lt), busy: Math.max(a.busy, a.cool, a.dive) }, from) }))
+      .filter((o): o is { a: Agent; I: Intercept } => !!o.I)
+      .sort((p, q) => p.I.t - q.I.t);
+    // Whoever called for it keeps it unless someone else is clearly quicker (no two men under one catch)
+    let best = opts[0] ?? null;
+    const mine = opts.find((o) => o.a === this.chaser);
+    if (best && mine && mine.I.t < best.I.t + 0.25) best = mine;
+    this.chaser = best?.a ?? null;
+    this.plan = best?.I ?? null;
+
+    const go = (a: Agent, x: number, z: number) => { a.tx = x; a.tz = z; a.moving = true; };
+    if (best) go(best.a, best.I.x, best.I.z);
     const k = this.men.find((a) => a.role === "keeper")!, b = this.men.find((a) => a.role === "bowler")!;
-    if (k !== best) { k.tx = 0.5; k.tz = 0.7; k.moving = true; }
-    if (b !== best) { b.tx = -0.6; b.tz = -PITCH - 0.7; b.moving = true; }
+    if (k !== this.chaser) go(k, 0.35, 0.75);
+    if (b !== this.chaser) go(b, -0.5, -PITCH - 0.8);
+
+    // Backing up: get behind the ball's line, not on top of the man fielding it
+    const T = best ? P.p[Math.min(stop, best.I.i + Math.round(0.5 / STEP))] : end;
+    const spare = this.men
+      .filter((a) => a.role === "field" && a !== this.chaser)
+      .sort((p, q) => Math.hypot(p.x - T.x, p.z - T.z) - Math.hypot(q.x - T.x, q.z - T.z));
+    spare.forEach((a, i) => {
+      const r = Math.hypot(a.x - T.x, a.z - T.z);
+      if (i < (best ? 1 : 2) && r < 45) {
+        const out = best ? 6 : 0, l = Math.max(1, Math.hypot(T.x, T.z));
+        let x = T.x + (T.x / l) * out, z = T.z + (T.z / l) * out;
+        const rr = Math.hypot(x, z - CENTRE_Z), lim = this.venue.radius - 1;
+        if (rr > lim) { x *= lim / rr; z = CENTRE_Z + ((z - CENTRE_Z) * lim) / rr; }
+        go(a, x, z);
+      } else if (i < 4 && inRing(a.x, a.z) && !a.close) {
+        // ring men close in on the stumps to back up the throw
+        const n = Math.hypot(a.x, a.z) < Math.hypot(a.x, a.z + PITCH);
+        const cz = n ? 0 : -PITCH, l = Math.max(1, Math.hypot(a.x, a.z - cz));
+        go(a, (a.x / l) * 11, cz + ((a.z - cz) / l) * 11);
+      } else a.moving = false;
+    });
   }
 
   private get clock() {
-    return this.slow > 0 ? 0.14 : this.lt < 0.45 && this.hit?.q === "perfect" ? 0.65 : 1;
+    return this.slow > 0 ? 0 : 1;
   }
 
   private live(dt0: number) {
@@ -1167,21 +1547,28 @@ class Engine {
     const i = Math.floor(this.lt / STEP);
     this.stepMen(dt);
     this.stepRun(dt);
-    if (!this.landed && P.bounced >= 0 && i >= P.bounced) this.landed = P.p[P.bounced];
+    if (P.bounced >= 0 && i >= P.bounced) {
+      this.grounded = true;
+      this.landed ??= P.p[P.bounced];
+    }
+    if (!this.holder) {
+      if (this.tryField(P, Math.min(i, P.rope >= 0 ? P.rope : i))) return;
+      if (!this.holder && (this.replan -= dt) <= 0 && this.path === P) this.assign(Math.min(i, P.p.length - 1));
+    }
+    if (this.path !== P) return;
     if (!this.holder && P.rope >= 0 && i >= P.rope) {
       this.boundary(P);
       return;
     }
-    if (!this.holder && this.chaser && i >= this.meet) this.take(P, Math.min(i, P.p.length - 1));
-    if (this.phase !== "live") return;
     if (this.holder && !this.throwing) {
       const h = this.holder;
       h.busy -= dt;
       if (h.busy <= 0) {
         const dN = Math.hypot(h.x, h.z), dF = Math.hypot(h.x, h.z + PITCH);
-        const end: 0 | 1 = dN < dF ? 0 : 1;
-        const dist = Math.min(dN, dF);
-        this.throwing = { from: { x: h.x, y: 1.9, z: h.z }, to: { x: 0, y: 0.75, z: end ? -PITCH : 0 }, t: 0, T: Math.max(0.18, dist / 27), end };
+        const end: 0 | 1 = dN < dF + 3 ? 0 : 1;
+        const dist = end ? dF : dN;
+        this.throwing = { from: { x: h.x, y: 1.9, z: h.z }, to: { x: 0, y: 0.75, z: end ? -PITCH : 0 }, t: 0, T: Math.max(0.2, dist / THROW_V), end };
+        h.busy = 0;
       }
     }
     if (this.throwing) {
@@ -1190,16 +1577,19 @@ class Engine {
       if (T.t >= T.T) {
         if (this.run) {
           const left = 1 - this.run.p;
-          if (left > 0.05 && !this.holder!.h.root.userData.missed) {
+          if (left > 0.04 && !this.holder!.h.root.userData.missed) {
             this.holder!.h.root.userData.missed = true;
-            if (Math.random() < 0.8 * this.diff.field) {
+            // A man at the stumps takes it and whips the bails off; otherwise it needs a direct hit
+            const cz = T.end ? -PITCH : 0;
+            const there = this.men.some((a) => a !== this.holder && Math.hypot(a.x, a.z - cz) < 1.8);
+            if (there ? left * RUN > 0.18 : Math.random() < 0.4) {
               this.breakStumps(T.end, V(1, 1.5, T.end ? -2 : 2));
               const userOut = (this.side === 0) === (T.end === 1);
               this.holder!.h.root.userData.missed = false;
               this.endRunOut(userOut);
               return;
             }
-            this.comment("Shy at the stumps, and it misses!");
+            this.comment(there ? "Just home! That was tight." : "Shy at the stumps, and it misses!");
           }
         } else {
           this.settleBall();
@@ -1227,67 +1617,104 @@ class Engine {
     return { x: p.x, z: p.z };
   }
 
-  private take(P: Path, i: number) {
-    const a = this.chaser!;
-    const p = P.p[i], q = P.p[Math.max(0, i - 3)];
-    const sp = Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z) / (3 * STEP);
-    const air = P.bounced < 0 || i < P.bounced;
-    const f = this.diff.field;
-    if (air) {
-      let c = 0.95 - Math.max(0, sp - 20) * 0.017 - (this.slack < 0.12 ? 0.22 : 0);
-      if (a.role === "keeper" || a.spot === "Slip") c = 0.8;
-      if (Math.random() < c * f) {
+  /** Every fielder near the ball's real path gets a hand to it if he physically can. True if play stopped. */
+  private tryField(P: Path, i: number): boolean {
+    const last = P.p.length - 1, from = Math.min(this.lastI, last), to = Math.min(i, last);
+    this.lastI = to;
+    if (this.lt < 0.1) return false;
+    for (let j = from; j <= to; j++) {
+      const q = P.p[j], n = P.p[Math.min(last, j + 1)];
+      if (q.y > 2.5) continue;
+      for (const a of this.men) {
+        if (a.cool > 0 || a.dive > 0 || this.lt < a.react) continue;
+        const r = Math.hypot(q.x - a.x, q.z - a.z);
+        const stand = r <= STAND_REACH;
+        // full-length dive: only as the ball is passing, only if it is low enough
+        const passing = Math.hypot(n.x - a.x, n.z - a.z) >= r;
+        const reach = DIVE_REACH - (a.role === "bowler" ? 0.6 : 0);
+        if (!stand && !(passing && r <= reach && q.y < 1.5)) continue;
+        if (stand && !passing && r > 0.3 && j < last) continue; // let it come into the hands
+        this.take(a, P, j, !stand);
+        return this.phase !== "live" || this.path !== P;
+      }
+    }
+    return false;
+  }
+
+  private take(a: Agent, P: Path, i: number, dive: boolean) {
+    const p = P.p[i], o = P.p[Math.max(0, i - 3)];
+    const vx = (p.x - o.x) / (3 * STEP), vz = (p.z - o.z) / (3 * STEP), sp = Math.hypot(vx, (p.y - o.y) / (3 * STEP), vz);
+    if (dive) {
+      a.dive = 0.85;
+      const f = Math.atan2(vx, vz) + Math.PI; // facing the ball
+      a.diveSide = (p.x - a.x) * Math.cos(f) - (p.z - a.z) * Math.sin(f) >= 0 ? 1 : -1;
+      a.h.root.userData.diveFace = f;
+      this.burst({ x: a.x, y: 0.1, z: a.z }, 8, ["#7fae5a", "#5d8a3f"], 1.4, 5, 0.5);
+    }
+    if (!this.grounded) {
+      if (Math.random() < catchChance({ dive, speed: sp, running: a.v > 3, close: a.close || a.role === "keeper" })) {
         this.holder = a;
         a.busy = 9;
         a.moving = false;
         audio.gloves(sp * 3.6);
         if (this.safe) {
           this.call("Caught, but safe", this.d!.noball ? "No ball" : "Free hit", "info");
+          this.grounded = true;
           a.busy = 0.5;
           return;
         }
         const b = this.m.bowl[this.m.bowler].name;
         const c2 = a.role === "bowler";
-        this.men.forEach((x) => { if (x !== a) x.moving = false; });
+        const where = a.spot.toLowerCase();
         this.wicket(
           c2 ? `c & b ${b}` : `c ${a.name} b ${b}`,
-          c2 ? `Caught and bowled ${b}` : `Caught ${a.name}, ${a.spot.toLowerCase()}`,
-          a.role === "keeper"
-            ? "Thin edge, and the keeper does the rest."
-            : a.spot === "Slip"
-              ? "Flies to slip. Taken low."
-              : say([`In the air... and ${a.name} holds it.`, `Straight down ${a.spot.toLowerCase()}'s throat.`, `${a.name} settles under it. Gone.`]),
+          c2 ? `Caught and bowled ${b}` : `Caught ${a.name}, ${where}`,
+          dive
+            ? say([`What a catch! ${a.name}, full stretch!`, `${a.name} dives... and it sticks! Unbelievable.`])
+            : a.role === "keeper"
+              ? "Edged, and the keeper does the rest."
+              : a.close
+                ? `Flies to ${where}. Taken.`
+                : say([`In the air... and ${a.name} holds it.`, `Straight down ${where}'s throat.`, `${a.name} settles under it. Gone.`]),
           { shot: { x: p.x, z: p.z } },
+          dive ? 3.3 : 2.9,
         );
         return;
       }
       this.comment(say([`Dropped! ${a.name} puts it down.`, `${a.name} gets hands to it... and spills it.`]));
       this.call("Dropped", a.name, "info");
       this.excite = 0.6;
+      audio.gloves(sp * 2.5);
       audio.cheer(0.35);
-      a.busy = 0.9;
-      this.relaunch(p, { x: (Math.random() - 0.5) * 6, y: 1.4, z: (Math.random() - 0.5) * 6 });
+      a.cool = 0.8;
+      this.relaunch(p, { x: vx * 0.22, y: 1.2, z: vz * 0.22 });
       return;
     }
-    if (Math.random() < 0.025 + (Math.max(0, sp - 18) * 0.012) / f && this.hit && !a.h.root.userData.fumbled) {
-      a.h.root.userData.fumbled = true;
-      this.comment(`Misfield from ${a.name}!`);
-      a.busy = 0.8;
-      this.relaunch(p, { x: ((p.x - q.x) / (3 * STEP)) * 0.55, y: 0.6, z: ((p.z - q.z) / (3 * STEP)) * 0.55 });
+    if (Math.random() > stopChance({ dive, speed: sp })) {
+      this.comment(dive ? `${a.name} gets fingertips to it!` : `Misfield from ${a.name}!`);
+      a.cool = 0.9;
+      const k = dive ? 0.45 : 0.6;
+      this.relaunch(p, { x: vx * k - vz * 0.12 * a.diveSide, y: 0.5, z: vz * k + vx * 0.12 * a.diveSide });
       return;
     }
+    if (dive && sp > 15) this.comment(say([`Terrific stop from ${a.name}!`, `${a.name} dives and saves runs.`]));
     this.holder = a;
-    a.busy = 0.42;
+    a.busy = dive ? 1.05 : a.v > 4 ? 0.55 : 0.4;
     a.moving = false;
     a.h.root.userData.missed = false;
-    if (!this.run && this.runs === 0 && sp > 14) audio.gloves(sp * 3.2);
+    if (sp > 14) audio.gloves(sp * 3);
   }
 
   private relaunch(p: Vec, v: Vec) {
     const keep = this.hit;
+    this.grounded = true;
+    this.lt = 0.35; // everyone has already reacted
     this.launch(p, v);
-    if (this.path) this.path.bounced = 0;
-    this.lt = 0;
+    const P = this.path!;
+    P.bounced = 0;
+    P.p = [...Array.from({ length: Math.round(0.35 / STEP) }, () => p), ...P.p];
+    if (P.rope >= 0) P.rope += Math.round(0.35 / STEP);
+    this.assign(Math.round(0.35 / STEP));
     this.hit = keep ? { ...keep, q: "ok" } : null;
   }
 
@@ -1298,12 +1725,21 @@ class Engine {
     const n = this.hit?.name ?? "Shot";
     if (six) {
       let j = P.rope;
-      while (j < P.p.length - 1 && P.p[j].y > 0.1) j++;
+      let peakY = 0;
+      for (let idx = 0; idx < P.p.length; idx++) {
+        if (P.p[idx].y > peakY) peakY = P.p[idx].y;
+        if (idx >= P.rope && P.p[idx].y <= 0.1) { j = idx; break; }
+      }
+      if (j === P.rope) {
+        while (j < P.p.length - 1 && P.p[j].y > 0.1) j++;
+      }
       const L = P.p[j];
       const dist = Math.round(Math.hypot(L.x, L.z + 1));
+      const heightM = Math.max(4, Math.round(peakY));
       const c = this.g.career;
-      if (this.m.cfg.kind !== "nets" && dist > c.longest) useGame.setState({ career: { ...c, longest: dist } });
-      this.call("Six", `${dist} metres. ${n}`, "six");
+      if (this.m.cfg.kind !== "nets" && this.m.cfg.kind !== "bowl_nets" && dist > c.longest) useGame.setState({ career: { ...c, longest: dist } });
+      this.showSixArc(P, j);
+      this.call("Six", `${dist} m · ${heightM} m high · ${n}`, "six");
       this.comment(say([`${n}. That is out of here.`, `Gone. ${dist} metres.`, "Don't bother chasing that one.", "Into the crowd, somebody is keeping that ball.", "High, handsome, and well over the rope."]));
       this.umpSig = "six";
       this.cheer(1);
@@ -1351,7 +1787,6 @@ class Engine {
 
   private coast(dt: number) {
     this.lt += dt;
-    this.stepMen(dt);
   }
 
   private stepRun(dt: number) {
@@ -1384,7 +1819,7 @@ class Engine {
       const a = this.holder ?? this.chaser;
       if (!a) return false;
       const x = this.holder ? a.x : a.tx, z = this.holder ? a.z : a.tz;
-      eta = (this.holder ? Math.max(0, a.busy) : this.meet * STEP - this.lt + 0.42) + Math.min(Math.hypot(x, z), Math.hypot(x, z + PITCH)) / 27;
+      eta = (this.holder ? Math.max(0, a.busy) : (this.plan?.i ?? 0) * STEP - this.lt + 0.45) + Math.min(Math.hypot(x, z), Math.hypot(x, z + PITCH)) / THROW_V;
     }
     return eta > RUN * (this.runs ? 1.12 : 1.03);
   }
@@ -1427,7 +1862,7 @@ class Engine {
       }
       this.umpSig = "out";
       this.call("Given out", "LBW", "out");
-      if (this.m.reviews > 0) {
+      if (this.m.reviews > 0 && !this.isBowlingMode) {
         this.phase = "review";
         this.g.setHud({ review: 7, phase: "review" });
       } else {
@@ -1521,29 +1956,43 @@ class Engine {
 
   // ------------------------------------------------------------------ people
   private stepMen(dt: number) {
+    const live = this.phase === "live";
+    const top = live ? SPRINT : this.phase === "pre" ? 4.6 : this.phase === "dead" ? 3 : 1.3;
     for (const a of this.men) {
-      if (!a.moving) continue;
-      if (this.lt < a.react) continue;
-      if (a.busy > 0 && a !== this.holder) {
-        a.busy -= dt;
+      a.cool = Math.max(0, a.cool - dt);
+      a.dive = Math.max(0, a.dive - dt);
+      if (a.role === "bowler" && !live && this.phase !== "dead") continue;
+      if (!a.moving || a.dive > 0 || (live && (this.lt < a.react || a === this.holder))) {
+        a.v = Math.max(0, a.v - 14 * dt);
         continue;
       }
       const dx = a.tx - a.x, dz = a.tz - a.z, r = Math.hypot(dx, dz);
-      const spd = (a.role === "bowler" ? 5.4 : 6.6) * (0.9 + 0.1 * this.diff.field);
-      const stop = a === this.chaser ? 0.45 : 0.2;
-      if (r < stop) {
+      if (r < 0.15) {
         a.moving = false;
+        a.v = 0;
         continue;
       }
-      const s = Math.min(r, spd * dt);
+      // accelerate, and ease up on arrival instead of stopping dead
+      const want = Math.min(top, Math.sqrt(2 * 9 * r) + 0.3);
+      a.v += clamp(want - a.v, -14 * dt, 6.5 * dt);
+      const s = Math.min(r, Math.max(0, a.v) * dt);
       a.x += (dx / r) * s;
       a.z += (dz / r) * s;
       a.d += s;
     }
   }
+  /** Ball is dead: stroll back to your mark. */
+  private walkBack() {
+    for (const a of this.men) {
+      if (a.role === "bowler") { a.moving = false; continue; }
+      a.tx = a.hx;
+      a.tz = a.hz;
+      a.moving = a.dive <= 0;
+    }
+  }
 
   private ballPos(): Vec {
-    if (this.throwing && this.phase !== "dead") {
+    if (this.throwing) {
       const T = this.throwing, k = clamp(T.t / T.T, 0, 1);
       return {
         x: T.from.x + (T.to.x - T.from.x) * k,
@@ -1551,9 +2000,12 @@ class Engine {
         z: T.from.z + (T.to.z - T.from.z) * k,
       };
     }
-    if (this.holder) return { x: this.holder.x, y: 1.15, z: this.holder.z };
+    if (this.holder) return { x: this.holder.x, y: this.holder.dive > 0 ? 0.25 : 1.15, z: this.holder.z };
     if (this.path) return this.path.p[Math.min(this.path.p.length - 1, Math.floor(this.lt / STEP))];
-    if (this.d && (this.phase === "flight" || this.phase === "past" || (this.phase === "dead" && this.ft > 0))) return deliveryPos(this.d, this.ft);
+    if (this.d && (this.phase === "flight" || this.phase === "past" || (this.phase === "dead" && this.ft > 0))) {
+      const p = deliveryPos(this.d, this.ft), k = Math.max(0, 1 - this.ft / 0.06), f = this.handFix;
+      return { x: p.x + f.x * k, y: p.y + f.y * k, z: p.z + f.z * k };
+    }
     const b = this.men.find((a) => a.role === "bowler");
     if (b) {
       b.h.elR.updateWorldMatrix(true, false);
@@ -1581,11 +2033,11 @@ class Engine {
         if (this.phase === "runup") {
           this.runT = Math.min(this.runT, T);
           const k = this.runT / T;
-          const z = z0 + (-19.2 - z0) * (0.75 * k + 0.25 * k * k);
+          const z = z0 + (-19.0 - z0) * (0.75 * k + 0.25 * k * k);
           a.d += Math.abs(z - a.z);
           a.z = z;
-          a.x = 0.9 - 0.14 * k;
-          h.at(a.x, a.z).face(0.55, 0);
+          a.x = this.d!.p0.x + 0.34 - 0.1 * k;
+          h.at(a.x, a.z).face(this.d!.p0.x, 0);
           const strideCount = Math.floor(a.d / 1.55);
           if (strideCount > this.lastStride) {
             this.lastStride = strideCount;
@@ -1607,6 +2059,11 @@ class Engine {
         continue;
       }
       h.at(a.x, a.z);
+      if (a.dive > 0) {
+        h.root.rotation.y = h.root.userData.diveFace ?? h.root.rotation.y;
+        h.diveStop(1 - a.dive / 0.85, a.diveSide);
+        continue;
+      }
       if (h.root.userData.appeal || (won && a.role !== ("umpire" as string))) {
         h.face(-0.35, -23);
         h.celebrate(t);
@@ -1629,93 +2086,82 @@ class Engine {
         }
         continue;
       }
-      if (a.moving && this.lt >= a.react && a.busy <= 0) {
+      if (a.moving && a.v > 0.5) {
         h.face(a.tx, a.tz);
-        if (a === this.chaser && this.path && this.meet * STEP - this.lt < 0.28 && bp.y > 0.8) h.catchHigh(bp.y);
-        else h.run(a.d, 0.28);
+        if (a === this.chaser && this.path && this.phase === "live" && (this.plan?.i ?? 1e9) * STEP - this.lt < 0.3 && bp.y > 0.8) h.catchHigh(bp.y);
+        else if (a.v < 1.8) h.walk(a.d);
+        else h.run(a.d, a.v > 5 ? 0.28 : 0.12);
         continue;
       }
       h.face(bp.x, bp.z);
       if (a === this.chaser && this.phase === "live" && !this.holder) {
         if (bp.y > 0.7) h.catchHigh(Math.min(2.4, bp.y));
-        else h.pickup();
+        else if (Math.hypot(bp.x - a.x, bp.z - a.z) < 5) h.pickup();
+        else h.ready(t, 0.8);
       } else if (a.role === "keeper" && (this.phase === "flight" || this.phase === "past")) {
         const p = this.d!;
         const kx = clamp(deliveryPos(p, timeAtZ(p, a.z)).x, -1.6, 1.6);
         a.x += (kx - a.x) * Math.min(1, dt * 4.5);
         h.at(a.x, a.z);
         h.ready(t, 0.88);
-      } else if (this.phase === "runup" || this.phase === "flight") {
-        h.ready(t, a.role === "keeper" || a.spot === "Slip" ? 1 : 0.55);
+      } else if (this.phase === "runup" || this.phase === "flight" || this.phase === "live") {
+        h.ready(t, a.role === "keeper" || a.close ? 1 : 0.55);
       } else {
         h.stand(t);
       }
     }
 
-    // Full-body Striker Batter animation (with exact two-handed bat IK!)
     const drs = this.phase === "drs";
-    if (this.striker) {
-      const showStriker = !drs && (this.isThird || this.broken[0]);
-      this.striker.root.visible = showStriker;
+
+    // Full-body 3D striker (visible in Broadcast 3rd-person cam and Bowling Nets mode)
+    const sm = this.strikerModel;
+    if (sm) {
+      const showStriker = !drs && (this.isBowlingMode || this.g.settings.camMode === "broadcast");
+      sm.root.visible = showStriker;
       if (showStriker) {
         const F = this.run;
+        const zs = this.side === 0 ? Z_NEAR : Z_FAR;
+        let sx = this.hs * -0.42 + this.px * this.hs;
+        let sz = Z_NEAR - this.adv;
         if (F) {
-          const from = this.side === 0 ? Z_NEAR : Z_FAR;
           const to = this.side === 0 ? Z_FAR : Z_NEAR;
-          const rz = from + (to - from) * F.p;
-          this.striker.at(1.25, rz).face(1.25, to);
-          this.striker.batterPose({
-            t,
-            hs: this.hs,
-            phase: "run",
-            backliftK: 0,
-            adv: 0,
-            px: 0,
-            aim: 0,
-            shotAnim: "drive_straight",
-            swingK: 0,
-            runP: F.p,
-            loft: false,
-          });
-        } else if (this.side === 1 || (this.runs > 0 && this.phase !== "pre")) {
-          const rz = this.side === 0 ? Z_NEAR : Z_FAR;
-          this.striker.at(1.25, rz).face(0, CENTRE_Z);
-          this.striker.lean(t);
-        } else {
-          // Authentic crease position: standing on leg/middle guard so bat rests right across stumps!
-          const bx = -0.36 * this.hs + this.px * this.hs;
-          const bz = -1.12 - this.adv;
-          this.striker.at(bx, bz);
-          const s = this.swing;
-          let bPhase: "stance" | "ready" | "backlift" | "swing" | "follow" = "stance";
-          let backliftK = 0;
-          let swingK = 0;
-          if (s) {
-            bPhase = s.age < s.dur ? "swing" : "follow";
-            swingK = s.age < s.dur ? s.age / s.dur : 1 + (s.age - s.dur);
-          } else if (this.phase === "flight" || this.phase === "past") {
-            bPhase = "backlift";
-            backliftK = 1;
-          } else if (this.phase === "runup") {
-            bPhase = "backlift";
-            backliftK = clamp((this.runT / this.runLen) * 1.15, 0, 1);
-          } else if (this.free > 0) {
-            bPhase = "ready";
-            backliftK = Math.sin((1 - this.free / 0.45) * Math.PI) * 0.65;
-          }
-          this.striker.batterPose({
-            t,
-            hs: this.hs,
-            phase: bPhase,
-            backliftK,
-            adv: this.adv,
-            px: this.px,
-            aim: this.lookX * this.hs,
-            shotAnim: s?.anim ?? "drive_straight",
-            swingK,
-            runP: 0,
-            loft: s?.intent === "loft",
-          });
+          sx = 1.25;
+          sz = zs + (to - zs) * F.p;
+        } else if (this.side === 1 || this.runs) {
+          sx = 1.25;
+          sz = zs;
+        }
+        sm.at(sx, sz);
+        const s = this.swing;
+        const bPhase = F
+          ? "run"
+          : s
+            ? s.age < s.dur
+              ? "swing"
+              : "follow"
+            : this.phase === "flight" || this.phase === "past"
+              ? "backlift"
+              : this.phase === "runup"
+                ? "ready"
+                : "stance";
+        sm.batterPose({
+          t,
+          hs: this.hs,
+          phase: bPhase,
+          backliftK: this.phase === "runup" ? clamp((this.runT / this.runLen - 0.3) / 0.6, 0, 1) : clamp(this.ft / 0.35, 0, 1),
+          adv: this.adv,
+          px: this.px,
+          aim: s ? s.aim : this.lookX,
+          shotAnim: s ? s.anim : "drive_straight",
+          swingK: s ? s.age / Math.max(0.04, s.dur) : 0,
+          runP: F?.p ?? 0,
+          loft: s?.intent === "loft",
+        });
+        if (this.duck > 0.02 && !F && !s) {
+          sm.hips.position.y -= this.duck * 0.32;
+          sm.torso.rotation.x += this.duck * 0.45;
+          sm.knL.rotation.x += this.duck * 0.55;
+          sm.knR.rotation.x += this.duck * 0.55;
         }
       }
     }
@@ -1747,8 +2193,7 @@ class Engine {
     this.men.forEach((a) => (a.h.root.visible = !drs));
   }
 
-  // ------------------------------------------------------------------ camera
-  private dip = 0;
+  // ------------------------------------------------------------------ camera (First-Person Helmet Cam ONLY, ZERO auto-dip!)
   private eye = V(-0.42, 1.62, -1);
 
   private camera(dt: number, cam: THREE.PerspectiveCamera) {
@@ -1764,66 +2209,44 @@ class Engine {
     }
 
     const bp = this.ballPos();
-    const punch = this.slow > 0 ? -4.5 : 0;
-    const sx = this.shake > 0 ? (Math.random() - 0.5) * 0.028 * this.shake : 0;
-    const sy = this.shake > 0 ? (Math.random() - 0.5) * 0.028 * this.shake : 0;
 
-    // 2. PRO BEHIND-BATTER 3RD-PERSON CAMERA (Default, rock-steady pitch view + dynamic broadcast ball-follow!)
-    if (this.isThird) {
-      const zoom = this.camZoom;
-      let goalPos: THREE.Vector3;
-      let goalLook: THREE.Vector3;
-      let wantFov = s.fov;
-
-      if (this.broken[0] && this.phase === "dead" && this.lt < 1.8 && !this.hit) {
-        // Dramatic close-in bowled camera on the flying stumps & bails
-        goalPos = V(this.hs * 1.1, 1.45, 2.35);
-        goalLook = V(0, 0.45, -0.3);
-        wantFov = 42;
-      } else if (this.lifted && (this.phase === "live" || this.phase === "dead") && this.lt > 0.16 && !this.broken[0]) {
-        // Smooth elevated broadcast camera tracking the hit ball across the stadium!
-        const dist = Math.hypot(bp.x, bp.z + 1);
-        const sideShift = clamp(bp.x * 0.14, -4.5, 4.5);
-        goalPos = V(this.hs * 0.35 + sideShift, 3.3 + clamp(bp.y * 0.25, 0, 3.2), 4.6 + clamp(dist * 0.04, 0, 2.5));
-        goalLook = V(bp.x, Math.max(0.6, bp.y * 0.85), bp.z);
-        wantFov = clamp(s.fov - clamp((dist - 22) / 55, 0, 1) * 18, 30, 56);
+    // 1b. Bowling Mode Camera (Broadcast behind-the-bowler view)
+    if (this.isBowlingMode) {
+      const bx = (this.d?.p0.x ?? 0.5) * 0.75 + 0.3;
+      const targetPos = V(bx, 2.75, -24.6);
+      cam.position.lerp(targetPos, Math.min(1, dt * 6));
+      if (this.lifted && (this.phase === "live" || this.phase === "dead")) {
+        cam.lookAt(bp.x * 0.65, Math.max(0.6, bp.y * 0.5), bp.z * 0.65);
+        this.fov(cam, 46, dt);
       } else {
-        // Locked pro batting broadcast camera behind batter's off/middle line
-        // Subtle parallax shift with aim so you feel the field without ever losing sight of the bowler!
-        const aimParallax = clamp(this.lookX, -1.6, 1.6) * (this.phase === "pre" ? 0.35 : 0.14);
-        const bx = this.hs * 0.34 + this.px * this.hs * 0.48;
-        const by = 2.02 * zoom;
-        const bz = 2.58 * zoom - this.adv * 0.22;
-        goalPos = V(bx - aimParallax * 0.45, by, bz);
-
-        // Look straight down the pitch toward bowler's release & landing corridor
-        let lookZ = -17.5;
-        let lookY = 0.96;
-        let lookX = aimParallax * 2.4;
-        if (this.phase === "flight" && this.d) {
-          // Subtle natural eye-tracking onto the approaching ball without jerking
-          const ballWeight = clamp(this.ft / Math.max(0.25, this.d.t1 + 0.12), 0, 0.45);
-          lookX = lookX * (1 - ballWeight) + bp.x * ballWeight * 0.8;
-          lookY = 0.96 * (1 - ballWeight * 0.45) + clamp(bp.y, 0.3, 1.8) * (ballWeight * 0.45);
-          lookZ = -17.5 * (1 - ballWeight * 0.5) + Math.min(-2, bp.z) * (ballWeight * 0.5);
-        }
-        goalLook = V(lookX, lookY, lookZ);
+        cam.lookAt(this.bowlAimX * 0.35, 0.72, -1.6);
+        this.fov(cam, 44, dt);
       }
-
-      const posLerp = this.phase === "pre" ? 6.5 : this.lifted ? 4.8 : 9.5;
-      const lookLerp = this.lifted ? 6.5 : 10.5;
-      this.camPos.lerp(goalPos, Math.min(1, dt * posLerp));
-      this.camTarget.lerp(goalLook, Math.min(1, dt * lookLerp));
-
-      cam.position.set(this.camPos.x + sx, this.camPos.y + sy, this.camPos.z);
-      cam.lookAt(this.camTarget);
-      this.fov(cam, wantFov + punch, dt);
       return;
     }
 
-    // 3. FIRST-PERSON HELMET CAMERA (Toggle with C)
+    const punch = this.kick.t < 0.12 ? -5 * this.kick.k : 0;
+    const sx = this.shake > 0 ? (Math.random() - 0.5) * 0.025 * this.shake : 0;
+    const sy = this.shake > 0 ? (Math.random() - 0.5) * 0.025 * this.shake : 0;
+
+    // 1c. Broadcast 3rd-Person Behind-Batter Cam
+    if (s.camMode === "broadcast") {
+      const e = this.eye;
+      e.set(this.hs * -0.42 + this.px * this.hs, 1.62 - this.duck * 0.46, Z_NEAR + EYE_BACK - this.adv);
+      const bCam = V(this.hs * -0.38 + this.px * this.hs * 0.45, 2.55, 4.75);
+      cam.position.set(bCam.x + sx, bCam.y + sy, bCam.z);
+      if (this.lifted && (this.phase === "live" || this.phase === "dead") && !this.broken[0]) {
+        cam.lookAt(bp.x * 0.75, Math.max(0.6, bp.y * 0.6), bp.z * 0.75);
+      } else {
+        cam.lookAt(this.lookX * 2.2, 0.92, -11.5);
+      }
+      this.fov(cam, 46 + punch * 0.5, dt);
+      return;
+    }
+
+    // 2. First-Person Helmet Cam — steady eye-line with smooth duck drop under bouncers
     const e = this.eye;
-    let tx = this.hs * -0.42 + this.px * this.hs, ty = 1.62, tz = Z_NEAR - this.adv;
+    let tx = this.hs * -0.42 + this.px * this.hs, ty = 1.62 - this.duck * 0.46, tz = Z_NEAR + EYE_BACK - this.adv;
     const F = this.run;
     const zs = this.side === 0 ? Z_NEAR : Z_FAR;
     if (F) {
@@ -1841,42 +2264,33 @@ class Engine {
     e.z += (tz - e.z) * Math.min(1, dt * (this.phase === "pre" ? 7 : 24));
 
     const idle = this.t - this.lastLook;
-    let headYaw = this.lookX;
-    let headPitch = this.lookY;
 
-    // During runup & flight in 1st-person, clamp head yaw so aiming a pull/cut NEVER makes you look away from the ball!
-    if (this.phase === "runup" || this.phase === "flight") {
-      headYaw = clamp(this.lookX * 0.28, -0.38, 0.38);
-      headPitch = clamp(this.lookY * 0.4, -0.22, 0.22);
-    } else if (this.broken[0] && this.phase === "dead" && this.lt < 1.4 && !this.hit && idle > 0.25) {
+    // Smooth optional ball follow ONLY after the ball is hit (or bowled), never during runup/flight!
+    if (this.broken[0] && this.phase === "dead" && this.lt < 1.4 && !this.hit && idle > 0.25) {
       const dx = 0 - e.x, dz = 0.1 - e.z;
-      headYaw = Math.atan2(dx, -dz);
-      headPitch = Math.atan2(0.35 - e.y, Math.hypot(dx, dz));
-    } else if (s.lookAssist && this.lifted && (this.phase === "live" || this.phase === "dead") && this.lt > 0.2 && !this.broken[0]) {
+      const yaw = Math.atan2(dx, -dz), pit = Math.atan2(0.35 - e.y, Math.hypot(dx, dz));
+      this.lookX += wrapAngle(yaw - this.lookX) * Math.min(1, dt * 6);
+      this.lookY += (clamp(pit, -0.55, 0.7) - this.lookY) * Math.min(1, dt * 6);
+    } else if (s.lookAssist && this.lifted && (this.phase === "live" || this.phase === "dead") && this.lt > 0.2 && idle > 0.35 && !this.broken[0]) {
       const dx = bp.x - e.x, dz = bp.z - e.z;
-      headYaw = Math.atan2(dx, -dz);
-      headPitch = clamp(Math.atan2(bp.y - e.y, Math.hypot(dx, dz)), -0.65, 0.85);
-    } else {
-      headYaw = clamp(this.lookX * 0.55, -1.35, 1.35);
+      const yaw = Math.atan2(dx, -dz), pit = Math.atan2(bp.y - e.y, Math.hypot(dx, dz));
+      this.lookX += wrapAngle(yaw - this.lookX) * Math.min(1, dt * 4.5);
+      this.lookY += (clamp(pit, -0.55, 0.85) - this.lookY) * Math.min(1, dt * 4.5);
     }
 
+    // While batting the eyes stay on the bowler: the mouse swings the aim right round, the head only leans that way.
+    const yawTo = this.aiming && this.softAim ? 0.5 * Math.tanh(this.lookX * 0.55) : this.lookX;
+    this.camYaw = this.aiming && this.softAim ? this.camYaw + wrapAngle(yawTo - this.camYaw) * Math.min(1, dt * 14) : yawTo;
+    // Head drops over the ball as the bat comes through, only during the stroke
+    const sw = this.swing;
+    const dipTo = sw && sw.age < sw.dur + 0.1 && this.side === 0 && !F ? clamp((e.y - sw.at.y) / Math.max(0.9, e.z - sw.at.z) - 0.36, 0, 0.42) : 0;
+    this.dip += (dipTo - this.dip) * Math.min(1, dt * (dipTo ? 16 : 7));
     cam.position.set(e.x + sx, e.y + sy, e.z);
     cam.rotation.order = "YXZ";
+    cam.rotation.set(clamp(this.lookY - this.dip, -0.85, 0.9), -this.camYaw, F ? Math.sin(F.p * 26) * 0.008 : 0);
 
-    let dip = 0;
-    if (this.phase === "runup") dip = -0.14 * clamp((this.runT - this.runLen + 0.9) / 0.9, 0, 1);
-    else if (this.phase === "flight" && this.d) {
-      const near = clamp(1 - (timeAtZ(this.d, this.zHit) - this.ft) / 0.35, 0, 1);
-      const pit = Math.atan2(bp.y - e.y, Math.max(1.2, e.z - bp.z));
-      dip = -0.16 + Math.min(0, pit * 0.52 + 0.24) * near;
-    } else if (this.swing && this.swing.age < this.swing.dur + 0.16) {
-      dip = this.dip;
-    }
-    this.dip += (dip - this.dip) * Math.min(1, dt * 8);
-    cam.rotation.set(clamp(headPitch + this.dip, -1.25, 1.15), -headYaw, F ? Math.sin(F.p * 26) * 0.008 : 0);
-
-    const far = this.lifted && this.phase !== "pre" && !F ? clamp((Math.hypot(bp.x - e.x, bp.z - e.z) - 28) / 58, 0, 1) * 18 : 0;
-    this.fov(cam, Math.max(54, s.fov + 4) - far + punch, dt);
+    const far = this.lifted && this.phase !== "pre" && !F ? clamp((Math.hypot(bp.x - e.x, bp.z - e.z) - 28) / 58, 0, 1) * 16 : 0;
+    this.fov(cam, s.fov - far + punch, dt);
   }
 
   private fov(cam: THREE.PerspectiveCamera, f: number, dt: number) {
@@ -1897,62 +2311,85 @@ class Engine {
   }
 
   private viewModel() {
-    const show = this.phase !== "drs" && !this.isThird;
+    const show = this.phase !== "drs" && !this.isBowlingMode && this.g.settings.camMode === "first";
     this.view.visible = show;
     this.legs.visible = show && !this.run && this.side === 0;
     if (!show) return;
 
     const e = this.eye, h = this.hs;
     const s = this.swing;
-    const tap = Math.sin(this.t * 4.6) * 0.015;
+    const yaw = this.camYaw;
+    // Everything below is in the batter's own frame: +x towards the off side, -z straight ahead
+    const local = (p: Vec) => {
+      const x = p.x - e.x, z = p.z - e.z, c = Math.cos(yaw), n = Math.sin(yaw);
+      return V((x * c + z * n) * h, p.y - e.y, z * c - x * n);
+    };
+    interface Key { p: THREE.Vector3; D: THREE.Vector3; F: THREE.Vector3 } // hands, handle-to-toe, face normal
+    const K = (px: number, py: number, pz: number, dx: number, dy: number, dz: number, fx: number, fy: number, fz: number): Key =>
+      ({ p: V(px, py, pz), D: V(dx, dy, dz).normalize(), F: V(fx, fy, fz).normalize() });
+    const mix = (a: Key, b: Key, k: number): Key => ({ p: a.p.clone().lerp(b.p, k), D: a.D.clone().lerp(b.D, k).normalize(), F: a.F.clone().lerp(b.F, k).normalize() });
 
-    // FIXED: Authentic cricket bat grip in 1st person — blade toe points DOWN toward crease in stance,
-    // lifts smoothly back toward 2nd slip during backlift (NEVER pointing upside down at the sky!)
-    const stance = this.pose(0.36, -0.5 + tap, -0.68, 0.14, -0.96, -0.22, -0.18, 0.12, -0.97);
-    const ready = this.pose(0.44, -0.34, -0.58, 0.42, -0.54, 0.72, -0.28, -0.22, -0.93);
-    const back = this.pose(0.46, -0.28, -0.44, 0.48, -0.25, 0.84, -0.18, -0.42, -0.88);
-    const mix = (a: typeof ready, b: typeof ready, k: number) => ({ p: a.p.clone().lerp(b.p, k), q: a.q.clone().slerp(b.q, k) });
+    const tap = Math.max(0, Math.sin(this.t * 4.4)) * 0.018;
+    // Natural cricket stance: bat rests low on the off side pointing downward, never blocking the bowler.
+    const stance = K(0.14, -0.44 + tap, -0.44, 0.14, -0.94, -0.31, -0.08, 0.3, -0.95);
+    const ready = K(0.21, -0.37, -0.4, 0.34, -0.82, 0.46, 0.42, -0.25, -0.87);
+    // Authentic backlift toward 2nd slip/gully on the right edge: clear sightline down the pitch, uncrossed wrists!
+    const back = K(0.27, -0.29, -0.36, 0.54, -0.42, 0.73, 0.62, -0.46, -0.63);
 
     let P = stance;
-    if (this.phase === "runup") P = mix(stance, ready, smooth(clamp(this.runT / this.runLen, 0, 1)));
-    if (this.phase === "flight" || this.phase === "past") P = ready;
-    if (this.free > 0) {
-      const k = Math.sin((1 - this.free / 0.45) * Math.PI);
-      P = mix(P, this.pose(0.32, -0.46, -0.72, 0.1, -0.95, -0.28, 0, 0.1, -1), k * 0.75);
-    }
+    if (this.phase === "runup") P = mix(stance, ready, smooth(clamp((this.runT / this.runLen - 0.32) / 0.52, 0, 1)));
+    if (this.phase === "flight" || this.phase === "past") P = mix(ready, back, smooth(clamp(this.ft / 0.38, 0, 1)));
+    if (this.free > 0 && !s) P = mix(P, K(0.18, -0.42, -0.48, 0.12, -0.68, -0.72, 0, 0.72, -0.69), Math.sin((1 - this.free / 0.45) * Math.PI));
+    let sweeping = false;
     if (this.run || this.side === 1 || (this.runs && this.phase !== "pre")) {
-      P = this.pose(0.34, -0.46 + Math.sin((this.run?.p ?? 0) * 26) * 0.03, -0.55, -0.25, -0.65, -0.72, 0, 1, 0);
+      P = K(0.24, -0.38 + Math.sin((this.run?.p ?? 0) * 26) * 0.025, -0.42, -0.25, -0.35, -0.9, 0, 0.92, -0.38);
     } else if (s) {
-      const isCross = s.anim === "cut" || s.anim === "pull" || s.anim === "hook";
-      const isLoft = s.intent === "loft";
-      const D = isCross ? V(0.86, -0.22, -0.45) : V(0.14, -0.94, -0.3);
-      D.normalize();
-      const bx = clamp((s.at.x - e.x) * h, -0.22, 1.15);
-      const by = clamp(s.at.y - e.y, -1.2, 0.25);
-      const bz = clamp(s.at.z - e.z, -1.5, -0.35);
-      const face = isCross ? [-0.45, isLoft ? 0.2 : -0.05, -0.85] : [0, isLoft ? 0.32 : -0.08, -1];
-      const hit = this.pose(bx - D.x * 0.48, by - D.y * 0.48, bz - D.z * 0.48 + 0.05, D.x, D.y, D.z, face[0], face[1], face[2]);
-      const out = isLoft
-        ? this.pose(0.28, -0.08, -0.84, 0.22, 0.82, -0.52, 0.2, 0.55, 0.75)
-        : this.pose(0.3, -0.28, -0.88, 0.16, 0.46, -0.87, 0, 0.88, 0.35);
-      const end = this.pose(-0.44, -0.24, -0.58, -0.58, 0.72, 0.24, 0.48, 0.32, 0.8);
-      const k = s.age / s.dur;
-      if (k < 0.32) P = mix(ready, back, k / 0.32);
-      else if (k < 1) P = mix(back, hit, Math.pow((k - 0.32) / 0.68, 1.45));
-      else {
-        const f = s.age - s.dur;
-        if (f < 0.15) P = mix(hit, out, Math.sin((f / 0.15) * Math.PI * 0.5));
-        else if (f < 0.44) P = mix(out, end, smooth((f - 0.15) / 0.29));
-        else P = mix(end, stance, smooth(clamp((f - 0.95) / 0.55, 0, 1)));
-      }
+      const cross = s.anim === "cut" || s.anim === "pull" || s.anim === "hook" || s.anim === "sweep";
+      const loft = s.intent === "loft", def = s.intent === "defense", cut = s.anim === "cut";
+      const B = local(s.at);
+      // Keep virtual contact target within realistic human arm reach so the swing stays grounded and proportional
+      B.set(clamp(B.x, -0.35, 0.55), clamp(B.y, -1.15, -0.05), clamp(B.z, -0.98, -0.42));
+      const th = s.aim * h - yaw * h; // aim relative to where the head points
+      const F = V(Math.sin(th), loft ? 0.34 : -0.08, -Math.cos(th)).normalize();
+      if (F.z > -0.2) F.set(Math.sign(F.x) * 0.9, F.y, -0.35).normalize();
+      const hitD = cut ? V(0.55, -0.16, -0.82) : cross ? V(0.76, s.anim === "sweep" ? -0.42 : -0.12, -0.64) : V(0.14, -0.95, loft ? -0.22 : def ? -0.12 : 0.08);
+      hitD.normalize();
+      const hitP = B.clone().addScaledVector(hitD, -0.48).addScaledVector(F, -0.04);
+      hitP.set(clamp(hitP.x, -0.28, 0.42), clamp(hitP.y, -0.56, -0.14), clamp(hitP.z, -0.56, -0.26));
+      const hit: Key = { p: hitP, D: hitD, F };
+      const mid = cross ? K(0.32, -0.24, -0.38, 0.88, -0.18, 0.42, 0.3, -0.3, -0.9) : K(0.24, -0.32, -0.44, 0.34, -0.62, 0.7, 0.15, -0.75, -0.64);
+      const out = def ? mix(hit, { ...hit, p: hit.p.clone().add(V(0, 0.01, -0.04)) }, 1)
+        : cut ? K(0.08, -0.18, -0.48, 0.08, 0.25, -0.96, 0.25, 0.92, 0.28)
+        : cross ? K(-0.14, -0.22, -0.46, -0.74, 0.14, -0.65, -0.66, 0.15, 0.73)
+        : K(0.06, -0.22, -0.52, 0.02, -0.12, -0.99, 0, 0.99, -0.12);
+      const end = def ? out
+        : cut ? K(-0.12, -0.12, -0.42, -0.38, 0.72, -0.58, 0.3, 0.55, 0.78)
+        : cross ? K(-0.24, -0.12, -0.38, -0.68, 0.58, 0.45, 0.2, -0.4, 0.89)
+        : loft ? K(-0.14, -0.08, -0.4, -0.45, 0.74, 0.5, 0.2, -0.45, 0.87)
+        : K(-0.02, -0.14, -0.48, -0.12, 0.65, -0.75, 0, 0.75, 0.65);
+      const k = s.age / s.dur, f = s.age - s.dur;
+      if (k < 1) {
+        const w = Math.pow(k, 1.35);
+        P = w < 0.42 ? mix(def ? ready : back, mid, w / 0.42) : mix(mid, hit, (w - 0.42) / 0.58);
+        sweeping = !def;
+      } else if (f < 0.11) { P = mix(hit, out, Math.sin((f / 0.11) * Math.PI * 0.5)); sweeping = !def; }
+      else if (f < 0.32) { P = mix(out, end, smooth((f - 0.11) / 0.21)); sweeping = !def; }
+      else P = mix(end, stance, smooth(clamp((f - 0.95) / 0.5, 0, 1)));
     }
+    // Recoil: a jar back up the handle, and the face twists if it was off the middle
+    const kt = this.kick.t, kd = Math.exp(-kt * 16) * this.kick.k;
+    if (kt < 0.4) P.p.add(V(Math.sin(kt * 95) * 0.01 * kd * (0.4 + Math.abs(this.kick.u)), Math.sin(kt * 120) * 0.012 * kd, 0.04 * kd));
+    const G = this.pose(P.p.x, P.p.y, P.p.z, P.D.x, P.D.y, P.D.z, P.F.x, P.F.y, P.F.z);
+    if (kt < 0.4) G.q.multiply(new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), -this.kick.u * 0.7 * kd * Math.cos(kt * 45)));
 
-    const yaw = clamp(this.lookX * 0.26, -0.36, 0.36);
+    // Keep first-person bat naturally aligned with your camera heading
     this.view.position.copy(e);
     this.view.rotation.set(0, -yaw, 0);
     this.view.scale.set(h, 1, 1);
-    this.batHold.position.copy(P.p);
-    this.batHold.quaternion.copy(P.q);
+    this.batHold.position.copy(G.p);
+    this.batHold.quaternion.copy(G.q);
+    this.view.updateMatrixWorld(true);
+    this.drawSwoosh(sweeping, P.p.clone().addScaledVector(P.D, 0.34), P.p.clone().addScaledVector(P.D, 0.74));
 
     const zone = this.g.hud.zone > 0;
     if (zone && Math.random() < 0.5 && this.phase !== "live") {
@@ -1960,22 +2397,35 @@ class Engine {
       this.burst(w, 1, ["#ff9a2b", "#ff4d1f", "#ffd25a"], 0.25, -1.4, 0.35, 0.09);
     }
 
-    const hand = (y: number) => V(0.06, y, 0.045).applyQuaternion(P.q).add(P.p);
-    const H0 = hand(0.065), H1 = hand(-0.045);
-    const el0 = V(-0.06, -0.62, -0.24).lerp(H0, 0.18), el1 = V(0.4, -0.64, -0.12).lerp(H1, 0.18);
-    this.limb(this.arms[0], H0, el0, 0.8);
-    this.limb(this.arms[1], H1, el1, 0.8);
-    this.limb(this.arms[2], H0.clone().lerp(el0, 0.62), V(-0.17, -0.42, 0.08).lerp(el0, 0.7), 1.25);
-    this.limb(this.arms[3], H1.clone().lerp(el1, 0.62), V(0.3, -0.42, 0.12).lerp(el1, 0.7), 1.25);
+    // Solve 2-bone analytical IK directly into the left (top) and right (bottom) glove wrist cuffs
+    const wTopLocal = this.gloveRig ? this.gloveRig.wristTop : V(-0.056, 0.084, 0.044);
+    const wBotLocal = this.gloveRig ? this.gloveRig.wristBot : V(0.056, -0.036, 0.044);
+    const wristTopView = wTopLocal.clone().applyQuaternion(G.q).add(G.p);
+    const wristBotView = wBotLocal.clone().applyQuaternion(G.q).add(G.p);
+    this.fpArms.update(wristTopView, wristBotView);
+
     this.legs.position.set(e.x, 0, e.z);
     this.legs.scale.x = h;
   }
 
-  private limb(m: THREE.Mesh, a: THREE.Vector3, b: THREE.Vector3, w: number) {
-    const d = b.clone().sub(a), l = d.length();
-    m.position.copy(a);
-    m.quaternion.setFromUnitVectors(V(0, -1, 0), d.normalize());
-    m.scale.set(w, l, w);
+  /** Blur the blade leaves in the air, so the swing reads even at full speed. */
+  private drawSwoosh(on: boolean, a: THREE.Vector3, b: THREE.Vector3) {
+    const T = this.swooshPts;
+    if (on) T.unshift({ a, b });
+    else T.pop();
+    T.length = Math.min(T.length, 14);
+    this.swoosh.visible = T.length > 1;
+    if (T.length < 2) return;
+    const pa = this.swoosh.geometry.attributes.position as THREE.BufferAttribute, ca = this.swoosh.geometry.attributes.color as THREE.BufferAttribute;
+    const hot = this.hit?.q === "perfect";
+    for (let i = 0; i < 14; i++) {
+      const q = T[Math.min(i, T.length - 1)], k = 0.34 * Math.max(0, 1 - i / T.length);
+      pa.setXYZ(i * 2, q.a.x, q.a.y, q.a.z);
+      pa.setXYZ(i * 2 + 1, q.b.x, q.b.y, q.b.z);
+      ca.setXYZW(i * 2, 1, hot ? 0.8 : 1, hot ? 0.4 : 0.95, 0);
+      ca.setXYZW(i * 2 + 1, 1, hot ? 0.8 : 1, hot ? 0.4 : 0.95, k);
+    }
+    pa.needsUpdate = ca.needsUpdate = true;
   }
 
   // ------------------------------------------------------------------ visuals
@@ -1986,9 +2436,10 @@ class Engine {
     this.ball.visible = this.phase !== "drs" && !(r > R + 9 && p.y < 9);
     this.ball.position.set(p.x, p.y, p.z);
 
-    // Keep the ball crisp and clearly readable down the pitch
-    const dist = cam.position.distanceTo(this.ball.position);
-    this.ball.scale.setScalar(clamp(0.92 + dist / 24, 0.92, 4.4));
+    // Real size at the bat. Further off it is drawn a touch larger and brighter, or it would be a 2-pixel dot.
+    const away = cam.position.distanceTo(this.ball.position);
+    this.ball.scale.setScalar(clamp(1 + (away - 3) * 0.05, 1, 5));
+    (this.ball.material as THREE.MeshStandardMaterial).emissiveIntensity = clamp(0.14 + away * 0.02, 0.14, 0.55);
 
     // Realistic 3D seam & spin rotation using true delivery omega!
     if ((this.phase === "flight" || this.phase === "past") && this.d) {
@@ -2004,7 +2455,7 @@ class Engine {
 
     this.ballShadow.visible = this.ball.visible && r < R + 2;
     this.ballShadow.position.set(p.x, 0.03, p.z);
-    this.ballShadow.scale.setScalar(clamp(0.8 + p.y * 0.12 + dist / 38, 0.8, 5));
+    this.ballShadow.scale.setScalar(clamp(0.9 + p.y * 0.08, 0.9, 1.8));
 
     const moving = this.phase === "flight" || this.phase === "past" || this.phase === "live" || (this.phase === "dead" && this.lifted && !this.holder);
     if (moving) this.trailPts.unshift(this.ball.position.clone());
@@ -2028,46 +2479,72 @@ class Engine {
     pa.needsUpdate = ca.needsUpdate = true;
   }
 
-  private helpers(cam: THREE.PerspectiveCamera) {
+  private showSixArc(P: Path, endIdx: number) {
+    this.clearTube();
+    const step = Math.max(1, Math.floor(endIdx / 38));
+    const pts: THREE.Vector3[] = [];
+    for (let k = 0; k <= endIdx; k += step) {
+      const q = P.p[k];
+      pts.push(V(q.x, q.y, q.z));
+    }
+    if (pts.length < 3) return;
+    this.tube = new THREE.Group();
+    const geo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 64, 0.055, 8);
+    const mat = new THREE.MeshBasicMaterial({ color: "#f2b632", transparent: true, opacity: 0.78 });
+    this.tube.add(new THREE.Mesh(geo, mat));
+    this.root.add(this.tube);
+  }
+
+  private helpers(_cam: THREE.PerspectiveCamera) {
     const inner = this.ring.userData.inner as THREE.Mesh;
-    const on = this.phase === "flight" && !this.swing && !!this.d;
-    const lvl = this.g.settings.difficulty;
+    this.ring.visible = inner.visible = false;
 
-    // 3D Ground Aim Arc & Pointer
-    const showAim = (this.phase === "pre" || this.phase === "runup" || this.phase === "flight") && !this.swing;
-    this.aimGuide.visible = showAim;
-    if (showAim) {
-      this.aimGuide.position.set(this.px * this.hs, 0.028, -1.12 - this.adv);
-      this.aimGuide.rotation.y = -this.lookX;
-      this.aimArrowMat.opacity = this.phase === "flight" ? 0.58 : 0.78;
-    }
-
-    // Pitch Bounce Marker (color-coded subtly: red for pace/swing, sky-blue for spin!)
-    this.marker.visible = !!this.d && lvl <= 2 && this.phase === "flight" && this.ft < this.d.t1 + 0.22;
-    if (this.marker.visible) {
-      this.marker.position.x = this.d!.bounce.x;
-      this.marker.position.z = this.d!.bounce.z;
-      this.marker.scale.set(1.25, 1, 2.1);
-      (this.marker.material as THREE.MeshBasicMaterial).color.set(this.d!.spin ? "#38bdf8" : "#e63946");
-    }
-
-    // Timing Ring (Rookie & Pro difficulties)
-    const show = on && lvl <= 1;
-    this.ring.visible = inner.visible = show;
-    if (!show) return;
-    const d = this.d!, th = timeAtZ(d, this.zHit), p = deliveryPos(d, th);
-    const rem = (th - this.ft) / this.ts - SWING;
-    if (rem < -this.diff.window) {
-      this.ring.visible = inner.visible = false;
+    if (this.isBowlingMode) {
+      this.aimGuide.visible = false;
+      this.timingRing.visible = false;
+      const showTarget = this.phase === "pre" || this.phase === "runup";
+      this.marker.visible = showTarget;
+      if (showTarget) {
+        this.marker.position.x = this.bowlAimX;
+        this.marker.position.z = this.bowlAimZ;
+        const pulse = this.bowlPhase === "meter" ? 1.15 : 0.95 + Math.sin(this.t * 6) * 0.1;
+        this.marker.scale.set(pulse * 1.15, 1, pulse * 1.45);
+        (this.marker.material as THREE.MeshBasicMaterial).color.set(pitchLengthColor(this.bowlAimZ, this.bowlStyle !== "fast"));
+      }
       return;
     }
-    for (const m of [this.ring, inner]) {
-      m.position.set(p.x, p.y, p.z);
-      m.quaternion.copy(cam.quaternion);
+
+    // The arrow on the turf is the shot you are about to play
+    const show = this.aiming && this.g.settings.aimArrow && !this.swing && (this.phase === "pre" || this.phase === "runup" || this.phase === "flight");
+    this.aimGuide.visible = show;
+    if (show) {
+      this.aimGuide.position.set(this.eye.x * 0.5, 0.028, -4.6 - this.adv);
+      this.aimGuide.rotation.y = -this.lookX;
     }
-    this.ring.scale.setScalar(Math.max(0.35, 1 + rem * 4.8));
-    const good = Math.abs(rem) < this.diff.window * 0.45;
-    (this.ring.material as THREE.MeshBasicMaterial).color.set(good ? "#4dff88" : rem < 0 ? "#ff4a3d" : "#f2b632");
+
+    // Color-coded pitch length marker + converging timing pulse ring
+    const showMarker = !!this.g.settings.pitchMarker && !!this.d && this.phase === "flight" && this.ft < this.d.t1 + 0.18;
+    this.marker.visible = showMarker;
+    this.timingRing.visible = showMarker && !this.swing;
+    if (showMarker) {
+      const d = this.d!;
+      const col = pitchLengthColor(d.bounce.z, d.spin);
+      this.marker.position.x = d.bounce.x;
+      this.marker.position.z = d.bounce.z;
+      this.marker.scale.set(0.95, 1, 1.3);
+      (this.marker.material as THREE.MeshBasicMaterial).color.set(col);
+
+      if (this.timingRing.visible) {
+        const tHit = Math.max(0.18, timeAtZ(d, this.zHit));
+        const remFrac = clamp((tHit - this.ft) / tHit, 0, 1);
+        const sc = 0.72 + remFrac * 1.55;
+        this.timingRing.position.x = d.bounce.x;
+        this.timingRing.position.z = d.bounce.z;
+        this.timingRing.scale.set(sc, 1, sc * 1.25);
+        (this.timingRing.material as THREE.MeshBasicMaterial).color.set(remFrac < 0.28 ? "#8fe0a2" : "#ffffff");
+        (this.timingRing.material as THREE.MeshBasicMaterial).opacity = 0.25 + (1 - remFrac) * 0.65;
+      }
+    }
   }
 
   private resetStumps() {
@@ -2173,7 +2650,7 @@ class Engine {
       bat: m ? `${u.short} v ${teamById(m.cfg.opp).short}` : u.name.toUpperCase(),
       score: m ? `${m.score}/${m.wkts}` : "MIDDLE IT",
       overs: m ? `${oversText(m.balls)} ov` : "",
-      line: m ? (m.target ? `NEED ${Math.max(0, m.target - m.score)} FROM ${Math.max(0, m.cfg.overs * 6 - m.balls)}` : `WICKETS LEFT ${maxWkts(m) - m.wkts}`) : "CLICK OR SCROLL TO SWING",
+      line: m ? (m.target ? `NEED ${Math.max(0, m.target - m.score)} FROM ${Math.max(0, m.cfg.overs * 6 - m.balls)}` : `WICKETS LEFT ${maxWkts(m) - m.wkts}`) : "CLICK TO SWING",
       p1: a ? `${a.name} ${a.runs}*` : "",
       p2: b ? `${b.name} ${b.runs}` : "",
       flash: this.flash?.s ?? null,
@@ -2222,7 +2699,7 @@ class Engine {
     g.beginPath(); g.arc(S / 2, S / 2, R * k, 0, 7); g.fill();
     g.strokeStyle = "#f3f0e4"; g.lineWidth = 3; g.stroke();
     g.strokeStyle = "rgba(243,240,228,0.35)"; g.lineWidth = 1.5; g.setLineDash([5, 5]);
-    g.beginPath(); g.arc(S / 2, S / 2, 27.4 * k, 0, 7); g.stroke(); g.setLineDash([]);
+    g.beginPath(); g.arc(X(0), Y(-PITCH), 27.43 * k, Math.PI, 0); g.arc(X(0), Y(0), 27.43 * k, 0, Math.PI); g.closePath(); g.stroke(); g.setLineDash([]);
     if (this.phase === "pre" || this.phase === "runup" || this.phase === "flight") {
       const a = this.lookX;
       g.fillStyle = "rgba(242,182,50,0.38)";
@@ -2244,11 +2721,12 @@ class Engine {
   }
 
   debug() {
-    return { phase: this.phase, d: this.d, ft: this.ft, tHit: this.d ? timeAtZ(this.d, this.zHit) : 0, ts: this.g.match ? this.ts : 1, runs: this.runs, hit: this.hit, opp: this.opp, camMode: this.g.settings.camMode };
+    return { phase: this.phase, d: this.d, ft: this.ft, tHit: this.d ? timeAtZ(this.d, this.zHit) : 0, ts: this.g.match ? this.ts : 1, runs: this.runs, hit: this.hit, opp: this.opp, fieldPlan: this.fieldPlanId, chaser: this.chaser?.spot, men: this.men.map((a) => ({ spot: a.spot, x: a.x, z: a.z, v: a.v, dive: a.dive })), ball: this.ballPos(), swing: this.swing, rope: this.path?.rope, zHit: this.zHit, holder: this.holder?.spot };
   }
 }
 
 const smooth = (k: number) => k * k * (3 - 2 * k);
+const wrapAngle = (a: number) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
 
 export const engine = new Engine();
 (window as unknown as { __eng: Engine }).__eng = engine;

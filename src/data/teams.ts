@@ -188,19 +188,19 @@ export interface Venue {
   note: string;
 }
 export const VENUES: Venue[] = [
-  { id: "mumbai", name: "Marine Drive Stadium", city: "Mumbai", time: "night", radius: 63, bounce: 1, turn: 1, swing: 1, roof: "#e8ecef", seat: "#4a6f8f", tiers: 2, back: "city", note: "Flat deck, short boundaries" },
-  { id: "kolkata", name: "Hooghly Gardens", city: "Kolkata", time: "night", radius: 66, bounce: 0.95, turn: 1.35, swing: 1, roof: "#d9c9a0", seat: "#6b3fa0", tiers: 2, back: "city", note: "Grips and turns" },
-  { id: "bengaluru", name: "Garden City Ground", city: "Bengaluru", time: "dusk", radius: 60, bounce: 1.05, turn: 0.9, swing: 0.9, roof: "#c9ced2", seat: "#b0303a", tiers: 1, back: "trees", note: "Tiny ground, sixes everywhere" },
-  { id: "melbourne", name: "Yarra Colosseum", city: "Melbourne", time: "dusk", radius: 74, bounce: 1.1, turn: 0.9, swing: 1, roof: "#eef1f2", seat: "#3b6a8f", tiers: 2, back: "city", note: "Huge boundaries, true bounce" },
-  { id: "perth", name: "Swan River Oval", city: "Perth", time: "day", radius: 70, bounce: 1.25, turn: 0.7, swing: 1.1, roof: "#b87333", seat: "#d96a24", tiers: 2, back: "trees", note: "Fastest pitch in the game" },
-  { id: "sydney", name: "Harbour Ground", city: "Sydney", time: "night", radius: 67, bounce: 1, turn: 1.25, swing: 0.9, roof: "#3f7a5c", seat: "#3b8a6a", tiers: 1, back: "city", note: "Helps the spinners" },
-  { id: "london", name: "St John's Ground", city: "London", time: "overcast", radius: 66, bounce: 1, turn: 0.85, swing: 1.6, roof: "#f3f3ee", seat: "#e9e7df", tiers: 1, back: "trees", note: "Cloud cover, big swing" },
-  { id: "leeds", name: "Kirkstall Lane", city: "Leeds", time: "overcast", radius: 64, bounce: 1.05, turn: 0.8, swing: 1.8, roof: "#7f8a92", seat: "#2f6fa8", tiers: 1, back: "trees", note: "It hoops all day" },
-  { id: "birmingham", name: "Bullring Park", city: "Birmingham", time: "day", radius: 65, bounce: 1, turn: 0.9, swing: 1.3, roof: "#3e4c78", seat: "#d3a127", tiers: 1, back: "city", note: "Rowdiest stand in England" },
-  { id: "capetown", name: "Tablerock Oval", city: "Cape Town", time: "day", radius: 65, bounce: 1.15, turn: 0.85, swing: 1.3, roof: "#a7443a", seat: "#3e7a4f", tiers: 1, back: "mountain", note: "Mountain breeze, seam movement" },
-  { id: "lahore", name: "Ravi Stadium", city: "Lahore", time: "dusk", radius: 68, bounce: 0.95, turn: 1.1, swing: 1.1, roof: "#a4553c", seat: "#2f8a52", tiers: 2, back: "trees", note: "Reverse swing late on" },
-  { id: "barbados", name: "Bridgetown Cove", city: "Barbados", time: "day", radius: 64, bounce: 1.1, turn: 1, swing: 1, roof: "#f2f2ee", seat: "#e0a92b", tiers: 1, back: "palms", note: "Steel drums and sea wind" },
-  { id: "dubai", name: "Ring of Fire Arena", city: "Dubai", time: "night", radius: 69, bounce: 0.9, turn: 1.2, swing: 0.9, roof: "#f0f0ea", seat: "#c98a2b", tiers: 2, back: "city", note: "Slow and low" },
+  { id: "mumbai", name: "Marine Drive Stadium", city: "Mumbai", time: "night", radius: 70, bounce: 1, turn: 1, swing: 1, roof: "#e8ecef", seat: "#4a6f8f", tiers: 2, back: "city", note: "Flat deck, short boundaries" },
+  { id: "kolkata", name: "Hooghly Gardens", city: "Kolkata", time: "night", radius: 72, bounce: 0.95, turn: 1.35, swing: 1, roof: "#d9c9a0", seat: "#6b3fa0", tiers: 2, back: "city", note: "Grips and turns" },
+  { id: "bengaluru", name: "Garden City Ground", city: "Bengaluru", time: "dusk", radius: 66, bounce: 1.05, turn: 0.9, swing: 0.9, roof: "#c9ced2", seat: "#b0303a", tiers: 1, back: "trees", note: "Tiny ground, sixes everywhere" },
+  { id: "melbourne", name: "Yarra Colosseum", city: "Melbourne", time: "dusk", radius: 82, bounce: 1.1, turn: 0.9, swing: 1, roof: "#eef1f2", seat: "#3b6a8f", tiers: 2, back: "city", note: "Huge boundaries, true bounce" },
+  { id: "perth", name: "Swan River Oval", city: "Perth", time: "day", radius: 80, bounce: 1.25, turn: 0.7, swing: 1.1, roof: "#b87333", seat: "#d96a24", tiers: 2, back: "trees", note: "Fastest pitch in the game" },
+  { id: "sydney", name: "Harbour Ground", city: "Sydney", time: "night", radius: 75, bounce: 1, turn: 1.25, swing: 0.9, roof: "#3f7a5c", seat: "#3b8a6a", tiers: 1, back: "city", note: "Helps the spinners" },
+  { id: "london", name: "St John's Ground", city: "London", time: "overcast", radius: 74, bounce: 1, turn: 0.85, swing: 1.6, roof: "#f3f3ee", seat: "#e9e7df", tiers: 1, back: "trees", note: "Cloud cover, big swing" },
+  { id: "leeds", name: "Kirkstall Lane", city: "Leeds", time: "overcast", radius: 72, bounce: 1.05, turn: 0.8, swing: 1.8, roof: "#7f8a92", seat: "#2f6fa8", tiers: 1, back: "trees", note: "It hoops all day" },
+  { id: "birmingham", name: "Bullring Park", city: "Birmingham", time: "day", radius: 71, bounce: 1, turn: 0.9, swing: 1.3, roof: "#3e4c78", seat: "#d3a127", tiers: 1, back: "city", note: "Rowdiest stand in England" },
+  { id: "capetown", name: "Tablerock Oval", city: "Cape Town", time: "day", radius: 72, bounce: 1.15, turn: 0.85, swing: 1.3, roof: "#a7443a", seat: "#3e7a4f", tiers: 1, back: "mountain", note: "Mountain breeze, seam movement" },
+  { id: "lahore", name: "Ravi Stadium", city: "Lahore", time: "dusk", radius: 76, bounce: 0.95, turn: 1.1, swing: 1.1, roof: "#a4553c", seat: "#2f8a52", tiers: 2, back: "trees", note: "Reverse swing late on" },
+  { id: "barbados", name: "Bridgetown Cove", city: "Barbados", time: "day", radius: 73, bounce: 1.1, turn: 1, swing: 1, roof: "#f2f2ee", seat: "#e0a92b", tiers: 1, back: "palms", note: "Steel drums and sea wind" },
+  { id: "dubai", name: "Ring of Fire Arena", city: "Dubai", time: "night", radius: 78, bounce: 0.9, turn: 1.2, swing: 0.9, roof: "#f0f0ea", seat: "#c98a2b", tiers: 2, back: "city", note: "Slow and low" },
 ];
 export const venueById = (id: string) => VENUES.find((v) => v.id === id)!;
 

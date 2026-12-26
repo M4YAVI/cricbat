@@ -1,7 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import type { Team } from "../data/teams";
 import { audio } from "../game/audio";
-import type { Shot } from "../game/match";
+import type { PitchSpot, Shot } from "../game/match";
 import { useGame, type Screen } from "../game/store";
 import { kitSwatch } from "../game/textures";
 import { cn } from "../utils/cn";
@@ -92,6 +92,37 @@ export function WagonWheel({ shots, size = 200 }: { shots: Shot[]; size?: number
       <circle r="27.4" fill="none" stroke="#35543f" strokeDasharray="3 3" />
       <rect x="-1.6" y="-10" width="3.2" height="20" fill="#d8c08c" />
       {shots.filter((s) => s.runs || s.out).map((s, i) => { const x = s.x, y = s.z + 10.06, k = Math.min(1, 75 / Math.max(1, Math.hypot(x, y))); return <line key={i} x1="0" y1="9" x2={x * k} y2={y * k} stroke={col(s)} strokeWidth={s.runs >= 4 ? 1.5 : 0.9} />; })}
+    </svg>
+  );
+}
+
+/** Hawkeye-style 22-yard pitch map showing bounce length zones and every delivery pitched. */
+export function PitchMap({ pitches, width = 128, height = 200 }: { pitches: PitchSpot[]; width?: number; height?: number }) {
+  // Pitch spans x in [-1.52..+1.52], z in [-14..0] (striker stumps at bottom y=184, bowler toward top)
+  const mapX = (x: number) => 64 + Math.max(-1.45, Math.min(1.45, x)) * 34;
+  const mapY = (z: number) => 184 + Math.max(-13.5, Math.min(0, z)) * 12.2;
+  const col = (p: PitchSpot) => (p.out ? "#e5404c" : p.runs === 6 ? "#f2b632" : p.runs === 4 ? "#f3f0e4" : p.spin ? "#38bdf8" : "#8fe0a2");
+  return (
+    <svg width={width} height={height} viewBox="0 0 128 200" role="img" aria-label="Pitch map of delivery bounce points">
+      <rect x="10" y="8" width="108" height="184" rx="4" fill="#c9b07e" stroke="#35543f" strokeWidth="2" />
+      {/* Length bands: Short, Good, Full, Yorker */}
+      <rect x="12" y={mapY(-12)} width="104" height={mapY(-7.5) - mapY(-12)} fill="#3b82f6" opacity="0.16" />
+      <rect x="12" y={mapY(-7.5)} width="104" height={mapY(-4.6) - mapY(-7.5)} fill="#f2b632" opacity="0.16" />
+      <rect x="12" y={mapY(-4.6)} width="104" height={mapY(-2.3) - mapY(-4.6)} fill="#f97316" opacity="0.18" />
+      <rect x="12" y={mapY(-2.3)} width="104" height={mapY(0) - mapY(-2.3)} fill="#ef4444" opacity="0.22" />
+      {/* Popping crease & stumps line */}
+      <line x1="12" y1={mapY(-1.22)} x2="116" y2={mapY(-1.22)} stroke="#f3f0e4" strokeWidth="1.5" />
+      <line x1="56" y1={mapY(0)} x2="72" y2={mapY(0)} stroke="#10231a" strokeWidth="3" strokeLinecap="round" />
+      {/* Stump channel guide */}
+      <line x1={mapX(-0.14)} y1="12" x2={mapX(-0.14)} y2={mapY(0)} stroke="#10231a" strokeOpacity="0.22" strokeDasharray="3 3" />
+      <line x1={mapX(0.14)} y1="12" x2={mapX(0.14)} y2={mapY(0)} stroke="#10231a" strokeOpacity="0.22" strokeDasharray="3 3" />
+      <text x="16" y={mapY(-9.8)} fontSize="8" fill="#10231a" opacity="0.7" fontWeight="700">SHORT</text>
+      <text x="16" y={mapY(-6)} fontSize="8" fill="#10231a" opacity="0.7" fontWeight="700">GOOD</text>
+      <text x="16" y={mapY(-3.4)} fontSize="8" fill="#10231a" opacity="0.7" fontWeight="700">FULL</text>
+      <text x="16" y={mapY(-0.5)} fontSize="7.5" fill="#10231a" opacity="0.7" fontWeight="700">YORKER</text>
+      {pitches.slice(-48).map((p, i) => (
+        <circle key={i} cx={mapX(p.x)} cy={mapY(p.z)} r={p.out ? 4.5 : 3.4} fill={col(p)} stroke="#10231a" strokeWidth="1" />
+      ))}
     </svg>
   );
 }

@@ -35,9 +35,12 @@ function useControls() {
     };
     const down = (e: MouseEvent) => {
       if (!live()) return;
+      const st = useGame.getState();
+      if (st.hud.scorecard) return;
+      if ((e.target as HTMLElement | null)?.closest("button, input, a")) return;
       if (e.button === 0 || e.button === 1 || e.button === 2) {
         e.preventDefault();
-        if (!document.pointerLockElement) lockPointer();
+        if (!document.pointerLockElement && st.match?.cfg.kind !== "bowl_nets") lockPointer();
         engine.mouseDown(e.button, e.shiftKey);
       }
     };
@@ -53,7 +56,7 @@ function useControls() {
         return;
       }
       if (!live()) return;
-      if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+      if (["Space", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
       if (!e.repeat) engine.key(e.code, true, e.shiftKey);
     };
     const up = (e: KeyboardEvent) => engine.key(e.code, false, false);
@@ -86,6 +89,8 @@ const SCREENS = { home: Home, quick: Quick, series: SeriesScreen, league: League
 
 export default function App() {
   const screen = useGame((s) => s.screen), paused = useGame((s) => s.paused);
+  const scorecard = useGame((s) => s.hud.scorecard);
+  const bowlMode = useGame((s) => s.match?.cfg.kind === "bowl_nets");
   const [fonts, setFonts] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   useControls();
@@ -96,11 +101,12 @@ export default function App() {
     Promise.race([Promise.all(["600", "700", "800"].map((w) => document.fonts.load(`${w} 40px 'Saira Extra Condensed'`))), new Promise((r) => setTimeout(r, 1500))]).then(go, go);
   }, []);
   const S = SCREENS[screen];
+  const cursor = screen === "match" && !paused && !scorecard ? (bowlMode ? "crosshair" : "none") : undefined;
   return (
-    <div ref={stage} id="stage" className="fixed inset-0" style={{ cursor: screen === "match" && !paused ? "none" : undefined }}>
+    <div ref={stage} id="stage" className="fixed inset-0" style={{ cursor }}>
       {fonts && (
         <>
-          <Canvas shadows="percentage" dpr={[1, 1.75]} camera={{ fov: 44, near: 0.04, far: 900 }} gl={{ antialias: true, powerPreference: "high-performance", toneMappingExposure: 1.04 }}>
+          <Canvas shadows="percentage" dpr={[1, 1.75]} camera={{ fov: 44, near: 0.04, far: 900 }} gl={{ antialias: true, powerPreference: "high-performance", toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.05 }}>
             <Stadium />
             <Loop />
           </Canvas>

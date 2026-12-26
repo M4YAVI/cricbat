@@ -1,19 +1,22 @@
 import { useEffect, useState } from "react";
 import { batById, BATS, COMPS, TEAMS, teamById, teamsIn, VENUES, venueById, type CompId } from "../data/teams";
 import { audio } from "../game/audio";
-import { CHALLENGES, DIFFS, newTournament, nrr, oversText, sortRows, userFixture, type MatchConfig } from "../game/match";
+import { CHALLENGES, newTournament, nrr, oversText, REALISM, sortRows, userFixture, type MatchConfig } from "../game/match";
 import { unlocked, useGame, type Settings } from "../game/store";
 import { cn } from "../utils/cn";
-import { Board, Btn, Pick, Shirt, Slot, TeamGrid, WagonWheel, runColor } from "./ui";
+import { Board, Btn, Pick, PitchMap, Shirt, Slot, TeamGrid, WagonWheel, runColor } from "./ui";
 import { lockPointer } from "./Hud";
 
 const OVERS = [{ v: 2, l: "2 overs" }, { v: 5, l: "5 overs" }, { v: 10, l: "10 overs" }, { v: 20, l: "20 overs" }];
 const any = <T,>(a: T[]) => a[Math.floor(Math.random() * a.length)];
-const diffOpts = DIFFS.map((d, i) => ({ v: i, l: d.name }));
 
 function Difficulty() {
-  const d = useGame((s) => s.settings.difficulty), set = useGame((s) => s.setSettings);
-  return <div><Pick label="Difficulty" value={d} options={diffOpts} onChange={(v) => set({ difficulty: v })} /><p className="mt-1.5 text-sm text-dust">{DIFFS[d].note}</p></div>;
+  return (
+    <div className="rounded-[4px] bg-slot px-3.5 py-2.5 text-sm">
+      <div className="font-display text-xl leading-none font-bold text-brass">{REALISM.name}</div>
+      <p className="mt-1 text-dust">{REALISM.note}</p>
+    </div>
+  );
 }
 
 export function Home() {
@@ -26,7 +29,8 @@ export function Home() {
     ["World Cup and leagues", t && t.stage !== "done" ? `${COMPS.find((x) => x.id === t.comp)!.name} in progress` : "World Cup, India, Australia, England", () => go("league")],
     ["International series", ser && ser.results.length < ser.length ? `${teamById(ser.user).short} v ${teamById(ser.opp).short} in progress` : "Best of three or five", () => go("series")],
     ["Finisher challenges", "Famous chases, impossible equations", () => go("challenges"), `${done.length}/${CHALLENGES.length}`],
-    ["Nets", "Endless balls, nobody gets out for good", () => { open({ user: hero, opp: hero === "aus" ? "ind" : "aus", overs: 999, venue: useGame.getState().heroVenue, kind: "nets", label: "Nets" }); lockPointer(); }],
+    ["Batting nets", "Endless balls, nobody gets out for good", () => { open({ user: hero, opp: hero === "aus" ? "ind" : "aus", overs: 999, venue: useGame.getState().heroVenue, kind: "nets", label: "Batting nets" }); lockPointer(); }],
+    ["Bowling nets", "Pick swing or spin, aim line and length, bowl to AI", () => { open({ user: hero, opp: hero === "aus" ? "ind" : "aus", overs: 999, venue: useGame.getState().heroVenue, kind: "bowl_nets", label: "Bowling nets" }); }],
     ["Bats and career", `${c.runs} runs, ${c.sixes} sixes`, () => go("locker")],
     ["Settings", "Difficulty, mouse, sound", () => go("settings")],
   ];
@@ -35,7 +39,7 @@ export function Home() {
       <section className="rise absolute inset-x-0 bottom-0 flex max-h-[70dvh] flex-col bg-board/95 md:inset-y-0 md:right-auto md:max-h-none md:w-[min(500px,50vw)]">
         <div className="px-5 pt-5 pb-4 md:px-8 md:pt-[4vh]">
           <h1 className="font-display text-7xl leading-[0.8] font-extrabold md:text-[clamp(84px,11vh,124px)]">Middle It</h1>
-          <p className="mt-3 max-w-[38ch] text-dust">Pro 3D cricket. Aim 360° with the mouse, strike with clicks or scroll wheel, press C to toggle 3rd/1st-person camera.</p>
+          <p className="mt-3 max-w-[38ch] text-dust">Realistic first-person cricket. Watch the seam, read the field, and time every shot.</p>
         </div>
         <nav className="scroll min-h-0 flex-1 border-t-2 border-rule">
           {rows.map(([a, b, f, n], i) => (
@@ -224,25 +228,19 @@ export function SettingsForm() {
   return (
     <div className="space-y-5">
       <Difficulty />
-      <Pick
-        label="Camera view (press C in match)"
-        value={s.camMode ?? "third"}
-        options={[{ v: "third" as const, l: "3rd-Person Pro" }, { v: "first" as const, l: "1st-Person Helmet" }]}
-        onChange={(v) => set({ camMode: v })}
-      />
-      <Pick
-        label="Scroll wheel behavior"
-        value={s.scrollMode ?? "swing"}
-        options={[{ v: "swing" as const, l: "Swing & Zoom" }, { v: "zoom" as const, l: "Zoom only" }]}
-        onChange={(v) => set({ scrollMode: v })}
-      />
+      <Pick label="Batting camera (V key in match)" value={s.camMode} options={[{ v: "first" as const, l: "Helmet cam" }, { v: "broadcast" as const, l: "Broadcast 3rd-person" }]} onChange={(camMode) => set({ camMode })} />
       {Range({ k: "sens", l: "Mouse aim sensitivity", min: 0.3, max: 2.5, step: 0.05 })}
-      {Range({ k: "fov", l: "Field of view", min: 44, max: 76, step: 1 })}
+      {Range({ k: "pace", l: "Ball speed (right end is true pace)", min: 0.6, max: 1, step: 0.05 })}
+      {Range({ k: "fov", l: "Field of view", min: 55, max: 85, step: 1 })}
       {Range({ k: "volume", l: "Volume", min: 0, max: 1, step: 0.05 })}
       {Range({ k: "crowd", l: "Crowd noise", min: 0, max: 1, step: 0.05 })}
+      {Check({ k: "softAim", l: "Keep my eyes on the bowler while I aim", d: "Turn off to look directly where you want to hit" })}
+      {Check({ k: "aimArrow", l: "Show aim arrow on the turf", d: "The direction a perfectly timed shot will go" })}
+      {Check({ k: "footAssist", l: "Automatic footwork", d: "Gets you in line with the ball. W A S D always overrides it" })}
+      {Check({ k: "pitchMarker", l: "Show pitch bounce marker", d: "Shows where the ball will pitch so you can judge length and line" })}
       {Check({ k: "invertScroll", l: "Flip scroll direction", d: "Scroll down plays lofted shots, scroll up plays along the ground" })}
       {Check({ k: "autoRun", l: "Partner calls the safe runs", d: "Turn off to run every single yourself by clicking" })}
-      {Check({ k: "lookAssist", l: "Follow the ball after I hit it", d: "Broadcast ball tracking in 3rd-person and follow look in 1st-person" })}
+      {Check({ k: "lookAssist", l: "Follow the ball after I hit it", d: "Your mouse always takes over when you move it" })}
       {Check({ k: "voice", l: "Spoken commentary", d: "Uses your browser's voice" })}
       {Check({ k: "shadows", l: "Shadows", d: "Turn off if the game runs slowly" })}
     </div>
@@ -287,7 +285,7 @@ export function Chase() {
 }
 
 export function ResultScreen() {
-  const m = useGame((s) => s.match)!, r = useGame((s) => s.result)!, { leave, open, set, settings } = useGame.getState();
+  const m = useGame((s) => s.match)!, r = useGame((s) => s.result)!, { leave, open, set } = useGame.getState();
   const cfg = m.cfg, U = teamById(cfg.user);
   useEffect(() => { if (r.won) { audio.cheer(1); audio.horn(); } else audio.groan(); }, [r]);
   const tied = r.won === null && cfg.kind !== "super" && cfg.kind !== "challenge" && !(cfg.kind === "league" && useGame.getState().tournament?.stage === "group");
@@ -304,9 +302,10 @@ export function ResultScreen() {
         <thead><tr className="text-sm text-dust"><th className="text-left font-normal">Batter</th>{["R", "B", "4s", "6s", "SR"].map((h) => <th key={h} className="w-11 font-normal">{h}</th>)}</tr></thead>
         <tbody>{m.bat.filter((b) => (b.in || b.how) && b.how !== "out earlier").map((b) => <tr key={b.idx} className="border-t border-rule"><td className="py-1 text-left"><span className="font-display text-xl font-bold">{b.name}</span> <span className="text-sm text-dust">{how(b)}</span></td><td className="font-display text-xl font-bold">{b.runs}</td><td>{b.balls}</td><td>{b.fours}</td><td>{b.sixes}</td><td>{b.balls ? Math.round((b.runs / b.balls) * 100) : 0}</td></tr>)}</tbody>
       </table>
-      <p className="mt-1.5 text-sm text-dust">Extras {m.extras}. Played on {DIFFS[settings.difficulty].name}.</p>
+      <p className="mt-1.5 text-sm text-dust">Extras {m.extras}. Played in {REALISM.name}.</p>
       <div className="mt-6 flex flex-wrap items-start gap-8">
         <div><h3 className="mb-2 font-display text-2xl font-bold">Wagon wheel</h3><WagonWheel shots={m.shots} /></div>
+        <div><h3 className="mb-2 font-display text-2xl font-bold">Pitch map</h3><PitchMap pitches={m.pitches} /></div>
         <div className="min-w-52 flex-1"><h3 className="mb-2 font-display text-2xl font-bold">Runs per over</h3>
           <div className="flex h-44 items-end gap-1 border-b-2 border-rule">{m.overRuns.map((x, i) => <div key={i} className="flex max-w-14 flex-1 flex-col items-center justify-end" style={{ height: "100%" }}><span className="font-display text-base font-bold">{x}</span><div className="w-full bg-brass" style={{ height: `${(x / max) * 82}%` }} /></div>)}</div>
         </div>
